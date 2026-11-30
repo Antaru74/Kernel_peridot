@@ -18,9 +18,6 @@ on:
       extra_configs:
         description: "Fragment config tambahan, dipisah spasi (opsional)"
         default: ""
-      clang_version:
-        description: "Versi AOSP clang (6.1 GKI: r510928)"
-        default: "r510928"
       build_zip:
         description: "Buat juga zip AnyKernel3 (flash lewat recovery)"
         type: boolean
@@ -30,7 +27,9 @@ permissions:
   contents: read
 
 env:
-  CLANG_VERSION: ${{ inputs.clang_version }}
+  # Kalau NEUTRON_BUILD diganti, NEUTRON_SHA256 juga harus diganti
+  NEUTRON_BUILD: "30062026"
+  NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
   KBUILD_BUILD_USER: Antaru74
   KBUILD_BUILD_HOST: github-actions
   GIT_TERMINAL_PROMPT: "0"
@@ -69,72 +68,47 @@ jobs:
           if [ -n "${KERNEL_TOKEN:-}" ]; then
             URL="${URL/https:\/\//https://x-access-token:${KERNEL_TOKEN}@}"
           fi
-          # --depth=1 wajib: history kernel ini jutaan commit
+          # --depth=1 wajib: history kernel jutaan commit
           git clone --depth=1 --single-branch --branch "$KERNEL_BRANCH" \
             "$URL" "$GITHUB_WORKSPACE/kernel"
           git -C "$GITHUB_WORKSPACE/kernel" log -1 --format='Commit: %h %s'
 
-      - name: Cache AOSP clang
+      - name: Cache Neutron clang
         id: clang-cache
         uses: actions/cache@v4
         with:
           path: ~/toolchains/clang
-          key: aosp-clang-${{ inputs.clang_version }}
+          key: neutron-clang-${{ env.NEUTRON_BUILD }}-${{ env.NEUTRON_SHA256 }}
 
-      - name: Fetch AOSP clang (LineageOS -> crDroid -> AOSP)
+      - name: Download Neutron clang
         if: steps.clang-cache.outputs.cache-hit != 'true'
         run: |
-          set -uo pipefail
-          V="$CLANG_VERSION"
+          set -euo pipefail
+          URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_BUILD}/neutron-clang-${NEUTRON_BUILD}.tar.zst"
+          FILE="$RUNNER_TEMP/neutron-clang.tar.zst"
           DEST="$HOME/toolchains/clang"
-          TMP="$RUNNER_TEMP/clang-src"
-          git lfs install
 
-          ok() { [ -x "$1/bin/clang" ] && "$1/bin/clang" --version >/dev/null 2>&1; }
+          curl -fL --retry 3 --retry-delay 5 -o "$FILE" "$URL"
+          echo "${NEUTRON_SHA256}  ${FILE}" | sha256sum -c -
 
-          # 1 repo = 1 rilis clang (gaya LineageOS: ..._clang-rXXXXXX)
-          try_single_repo() {
-            rm -rf "$TMP" "$DEST"
-            git clone --depth=1 "$1" "$TMP" || return 1
-            git -C "$TMP" lfs pull || true
-            ok "$TMP" || return 1
-            mkdir -p "$DEST" && cp -a "$TMP/." "$DEST/" && rm -rf "$DEST/.git"
-          }
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          zstd -dc "$FILE" | tar -x -C "$DEST"
+          rm -f "$FILE"
 
-          # 1 repo = banyak folder clang-rXXXXXX (gaya crDroid / AOSP)
-          try_host_repo() {
-            rm -rf "$TMP" "$DEST"
-            git clone --depth=1 --filter=blob:none --sparse "$1" "$TMP" || return 1
-            git -C "$TMP" sparse-checkout set "clang-$V" || return 1
-            git -C "$TMP" lfs pull || true
-            ok "$TMP/clang-$V" || return 1
-            mkdir -p "$DEST" && cp -a "$TMP/clang-$V/." "$DEST/"
-          }
-
-          # Fallback terakhir: tarball resmi AOSP
-          try_archive() {
-            rm -rf "$DEST"; mkdir -p "$DEST"
-            curl -fsSL --retry 3 "$1" | tar -xz -C "$DEST" || return 1
-            ok "$DEST"
-          }
-
-          if   try_single_repo "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-$V"; then
-            echo "Sumber clang: LineageOS (per-versi)"
-          elif try_host_repo "https://github.com/LineageOS/android_prebuilts_clang_host_linux-x86"; then
-            echo "Sumber clang: LineageOS (host)"
-          elif try_host_repo "https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86"; then
-            echo "Sumber clang: crDroid"
-          elif try_archive "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/clang-$V.tar.gz"; then
-            echo "Sumber clang: AOSP resmi (main-kernel)"
-          else
-            echo "::error::clang-$V tidak ditemukan di semua sumber"
+      - name: Locate clang
+        run: |
+          set -euo pipefail
+          # bin/ bisa ada di root arsip atau di dalam 1 subfolder, cari otomatis
+          CLANG_BIN="$(find "$HOME/toolchains/clang" -maxdepth 3 -path '*/bin/clang' | head -n 1)"
+          if [ -z "$CLANG_BIN" ]; then
+            echo "::error::bin/clang tidak ditemukan di arsip Neutron"
             exit 1
           fi
-
-      - name: Show toolchain
-        run: |
-          "$HOME/toolchains/clang/bin/clang" --version | head -n 3
-          ls "$HOME/toolchains/clang/bin" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$'
+          BIN_DIR="$(dirname "$CLANG_BIN")"
+          echo "CLANG_BIN_DIR=$BIN_DIR" >> "$GITHUB_ENV"
+          "$CLANG_BIN" --version | head -n 3
+          ls "$BIN_DIR" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$' || true
 
       - name: Build Image
         working-directory: kernel
@@ -143,14 +117,15 @@ jobs:
           EXTRA_CONFIGS: ${{ inputs.extra_configs }}
         run: |
           set -eo pipefail
-          export PATH="$HOME/toolchains/clang/bin:$PATH"
+          export PATH="$CLANG_BIN_DIR:$PATH"
+          clang --version | head -n 1
 
           if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
             echo "::error::arch/arm64/configs/$DEFCONFIG tidak ada"
             exit 1
           fi
 
-          # Sesuai Android-Kernel-Tutorials (6.1+): hanya clang, tanpa CROSS_COMPILE
+          # Kernel 6.1+: hanya clang (LLVM=1), tanpa CROSS_COMPILE
           ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
 
           make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
