@@ -1,0 +1,241 @@
+name: Build Peridot Kernel
+
+# Taruh file ini di: .github/workflows/build-peridot-kernel.yml
+# Jalankan dari tab Actions -> "Build Peridot Kernel" -> Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "URL repo kernel"
+        default: "https://github.com/Antaru74/Kernel_peridot"
+      kernel_branch:
+        description: "Branch kernel"
+        default: "lineage-24.0"
+      defconfig:
+        description: "Defconfig (relatif terhadap arch/arm64/configs)"
+        default: "vendor/peridot_defconfig"
+      extra_configs:
+        description: "Fragment config tambahan, dipisah spasi (opsional)"
+        default: ""
+      clang_version:
+        description: "Versi AOSP clang (6.1 GKI: r510928)"
+        default: "r510928"
+      build_zip:
+        description: "Buat juga zip AnyKernel3 (flash lewat recovery)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CLANG_VERSION: ${{ inputs.clang_version }}
+  KBUILD_BUILD_USER: Antaru74
+  KBUILD_BUILD_HOST: github-actions
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex patch pkg-config git git-lfs curl tar \
+            xz-utils zip unzip cpio rsync kmod perl python3 python-is-python3 \
+            libssl-dev libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
+            lz4 zstd device-tree-compiler file
+
+      - name: Clone kernel source
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          # Opsional: isi secret KERNEL_TOKEN (PAT) kalau repo kernel private
+          KERNEL_TOKEN: ${{ secrets.KERNEL_TOKEN }}
+        run: |
+          set -e
+          URL="$KERNEL_REPO"
+          if [ -n "${KERNEL_TOKEN:-}" ]; then
+            URL="${URL/https:\/\//https://x-access-token:${KERNEL_TOKEN}@}"
+          fi
+          # --depth=1 wajib: history kernel ini jutaan commit
+          git clone --depth=1 --single-branch --branch "$KERNEL_BRANCH" \
+            "$URL" "$GITHUB_WORKSPACE/kernel"
+          git -C "$GITHUB_WORKSPACE/kernel" log -1 --format='Commit: %h %s'
+
+      - name: Cache AOSP clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/clang
+          key: aosp-clang-${{ inputs.clang_version }}
+
+      - name: Fetch AOSP clang (LineageOS -> crDroid -> AOSP)
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -uo pipefail
+          V="$CLANG_VERSION"
+          DEST="$HOME/toolchains/clang"
+          TMP="$RUNNER_TEMP/clang-src"
+          git lfs install
+
+          ok() { [ -x "$1/bin/clang" ] && "$1/bin/clang" --version >/dev/null 2>&1; }
+
+          # 1 repo = 1 rilis clang (gaya LineageOS: ..._clang-rXXXXXX)
+          try_single_repo() {
+            rm -rf "$TMP" "$DEST"
+            git clone --depth=1 "$1" "$TMP" || return 1
+            git -C "$TMP" lfs pull || true
+            ok "$TMP" || return 1
+            mkdir -p "$DEST" && cp -a "$TMP/." "$DEST/" && rm -rf "$DEST/.git"
+          }
+
+          # 1 repo = banyak folder clang-rXXXXXX (gaya crDroid / AOSP)
+          try_host_repo() {
+            rm -rf "$TMP" "$DEST"
+            git clone --depth=1 --filter=blob:none --sparse "$1" "$TMP" || return 1
+            git -C "$TMP" sparse-checkout set "clang-$V" || return 1
+            git -C "$TMP" lfs pull || true
+            ok "$TMP/clang-$V" || return 1
+            mkdir -p "$DEST" && cp -a "$TMP/clang-$V/." "$DEST/"
+          }
+
+          # Fallback terakhir: tarball resmi AOSP
+          try_archive() {
+            rm -rf "$DEST"; mkdir -p "$DEST"
+            curl -fsSL --retry 3 "$1" | tar -xz -C "$DEST" || return 1
+            ok "$DEST"
+          }
+
+          if   try_single_repo "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-$V"; then
+            echo "Sumber clang: LineageOS (per-versi)"
+          elif try_host_repo "https://github.com/LineageOS/android_prebuilts_clang_host_linux-x86"; then
+            echo "Sumber clang: LineageOS (host)"
+          elif try_host_repo "https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86"; then
+            echo "Sumber clang: crDroid"
+          elif try_archive "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/clang-$V.tar.gz"; then
+            echo "Sumber clang: AOSP resmi (main-kernel)"
+          else
+            echo "::error::clang-$V tidak ditemukan di semua sumber"
+            exit 1
+          fi
+
+      - name: Show toolchain
+        run: |
+          "$HOME/toolchains/clang/bin/clang" --version | head -n 3
+          ls "$HOME/toolchains/clang/bin" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$'
+
+      - name: Build Image
+        working-directory: kernel
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
+        run: |
+          set -eo pipefail
+          export PATH="$HOME/toolchains/clang/bin:$PATH"
+
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "::error::arch/arm64/configs/$DEFCONFIG tidak ada"
+            exit 1
+          fi
+
+          # Sesuai Android-Kernel-Tutorials (6.1+): hanya clang, tanpa CROSS_COMPILE
+          ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
+
+          make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
+          echo "KVER=$(make "${ARGS[@]}" -s kernelversion)" >> "$GITHUB_ENV"
+
+          # Target "Image" saja: raw Image, tanpa modul / dtb / gz
+          make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Collect Image
+        run: |
+          set -e
+          IMG="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image"
+          test -s "$IMG"
+          mkdir -p dist
+          cp "$IMG" dist/Image
+          echo "SHORT_SHA=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "STAMP=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+          file dist/Image
+          ls -lh dist/Image
+          sha256sum dist/Image | tee dist/Image.sha256
+
+      - name: Upload Image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          path: |
+            dist/Image
+            dist/Image.sha256
+          if-no-files-found: error
+
+      - name: Package AnyKernel3 zip
+        if: inputs.build_zip
+        run: |
+          set -e
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          cd ak3
+          rm -rf .git .github README.md
+          cp ../dist/Image Image
+
+          cat > anykernel.sh <<'EOF'
+          ### AnyKernel3 - peridot (POCO F6 / Redmi Turbo 3)
+
+          properties() { '
+          kernel.string=Peridot kernel by Antaru74
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=peridot
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          # Hanya ganti kernel di partisi boot, ramdisk tidak diubah
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          block=boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          zip -r9 "../dist/Peridot-Kernel-${KVER}-${STAMP}.zip" . -x '*.placeholder'
+
+      - name: Upload AnyKernel3 zip
+        if: inputs.build_zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
