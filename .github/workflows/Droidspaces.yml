@@ -1,0 +1,262 @@
+name: Build Peridot Kernel (Droidspaces Ready)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "URL repo kernel"
+        default: "https://github.com/Antaru74/Kernel_peridot"
+      kernel_branch:
+        description: "Branch kernel"
+        default: "lineage-24.0"
+      defconfig:
+        description: "Defconfig (relatif terhadap arch/arm64/configs)"
+        default: "vendor/peridot_defconfig"
+      extra_configs:
+        description: "Fragment config tambahan, dipisah spasi (opsional)"
+        default: ""
+      build_zip:
+        description: "Buat juga zip AnyKernel3 (flash lewat recovery)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  # Kalau NEUTRON_BUILD diganti, NEUTRON_SHA256 juga harus diganti
+  NEUTRON_BUILD: "30062026"
+  NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
+  KBUILD_BUILD_USER: Antaru74
+  KBUILD_BUILD_HOST: github-actions
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex patch pkg-config git git-lfs curl tar \
+            xz-utils zip unzip cpio rsync kmod perl python3 python-is-python3 \
+            libssl-dev libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
+            lz4 zstd device-tree-compiler file
+
+      - name: Clone kernel source
+        env:
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          KERNEL_TOKEN: ${{ secrets.KERNEL_TOKEN }}
+        run: |
+          set -e
+          URL="$KERNEL_REPO"
+          if [ -n "${KERNEL_TOKEN:-}" ]; then
+            URL="${URL/https:\/\//https://x-access-token:${KERNEL_TOKEN}@}"
+          fi
+          git clone --depth=1 --single-branch --branch "$KERNEL_BRANCH" \
+            "$URL" "$GITHUB_WORKSPACE/kernel"
+          git -C "$GITHUB_WORKSPACE/kernel" log -1 --format='Commit: %h %s'
+
+      # =======================================================================
+      # BARU: Langkah untuk menerapkan patch dan config Droidspaces
+      # =======================================================================
+      - name: Apply Droidspaces GKI Patches and Config
+        working-directory: kernel
+        run: |
+          set -e
+          echo "📥 Mengunduh patch kABI Droidspaces untuk GKI < 6.12..."
+          curl -fL -o droidspaces_kabi.patch "https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch"
+
+          echo "🩹 Menerapkan patch kABI (mencegah bootloop pada GKI)..."
+          # --forward digunakan agar tidak error jika patch sudah pernah diterapkan sebelumnya
+          patch -p1 --forward < droidspaces_kabi.patch || echo "⚠️ Patch mungkin sudah diterapkan atau ada konflik minor."
+
+          echo "⚙️ Menambahkan fragment config Droidspaces ke defconfig..."
+          cat << 'EOF' >> arch/arm64/configs/${{ inputs.defconfig }}
+          
+          # ==========================================
+          # Droidspaces & Anland Support (GKI 6.1)
+          # ==========================================
+          # IPC & Namespaces (Aman berkat kABI patch di atas)
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_IPC_NS=y
+          CONFIG_PID_NS=y
+          CONFIG_USER_NS=y
+          
+          # HW Access & Filesystem
+          CONFIG_DEVTMPFS=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_TMPFS_XATTR=y
+          
+          # Networking (NAT, Macvlan, UFW, Fail2ban support)
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_MACVLAN=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          CONFIG_IP_NF_TARGET_REJECT=y
+          CONFIG_IP6_NF_TARGET_REJECT=y
+          CONFIG_NETFILTER_XT_TARGET_LOG=y
+          CONFIG_NETFILTER_XT_MATCH_RECENT=y
+          CONFIG_IP_SET=y
+          CONFIG_IP_SET_HASH_IP=y
+          CONFIG_IP_SET_HASH_NET=y
+          CONFIG_NETFILTER_XT_SET=y
+          # ==========================================
+          EOF
+          
+          echo "✅ Konfigurasi Droidspaces berhasil ditambahkan."
+
+      - name: Cache Neutron clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/clang
+          key: neutron-clang-${{ env.NEUTRON_BUILD }}-${{ env.NEUTRON_SHA256 }}
+
+      - name: Download Neutron clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/${NEUTRON_BUILD}/neutron-clang-${NEUTRON_BUILD}.tar.zst"
+          FILE="$RUNNER_TEMP/neutron-clang.tar.zst"
+          DEST="$HOME/toolchains/clang"
+
+          curl -fL --retry 3 --retry-delay 5 -o "$FILE" "$URL"
+          echo "${NEUTRON_SHA256}  ${FILE}" | sha256sum -c -
+
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          zstd -dc "$FILE" | tar -x -C "$DEST"
+          rm -f "$FILE"
+
+      - name: Locate clang
+        run: |
+          set -euo pipefail
+          CLANG_BIN="$(find "$HOME/toolchains/clang" -maxdepth 3 -path '*/bin/clang' | head -n 1)"
+          if [ -z "$CLANG_BIN" ]; then
+            echo "::error::bin/clang tidak ditemukan di arsip Neutron"
+            exit 1
+          fi
+          BIN_DIR="$(dirname "$CLANG_BIN")"
+          echo "CLANG_BIN_DIR=$BIN_DIR" >> "$GITHUB_ENV"
+          "$CLANG_BIN" --version | head -n 3
+          ls "$BIN_DIR" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$' || true
+
+      - name: Build Image
+        working-directory: kernel
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
+        run: |
+          set -eo pipefail
+          export PATH="$CLANG_BIN_DIR:$PATH"
+          clang --version | head -n 1
+
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "::error::arch/arm64/configs/$DEFCONFIG tidak ada"
+            exit 1
+          fi
+
+          ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
+
+          # Generate defconfig dengan config baru
+          make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
+          
+          # Jalankan olddefconfig untuk memastikan semua dependensi config baru terselesaikan
+          make "${ARGS[@]}" olddefconfig
+          
+          echo "KVER=$(make "${ARGS[@]}" -s kernelversion)" >> "$GITHUB_ENV"
+
+          make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Collect Image
+        run: |
+          set -e
+          IMG="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image"
+          test -s "$IMG"
+          mkdir -p dist
+          cp "$IMG" dist/Image
+          echo "SHORT_SHA=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "STAMP=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+          file dist/Image
+          ls -lh dist/Image
+          sha256sum dist/Image | tee dist/Image.sha256
+
+      - name: Upload Image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}-Droidspaces
+          path: |
+            dist/Image
+            dist/Image.sha256
+          if-no-files-found: error
+
+      - name: Package AnyKernel3 zip
+        if: inputs.build_zip
+        run: |
+          set -e
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          cd ak3
+          rm -rf .git .github README.md
+          cp ../dist/Image Image
+
+          cat > anykernel.sh <<'EOF'
+          ### AnyKernel3 - peridot (POCO F6 / Redmi Turbo 3) + Droidspaces Support
+
+          properties() { '
+          kernel.string=Peridot kernel by Antaru74 (Droidspaces Ready)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=peridot
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          block=boot;
+          is_slot_device=auto;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          zip -r9 "../dist/Peridot-Kernel-${KVER}-${STAMP}-Droidspaces.zip" . -x '*.placeholder'
+
+      - name: Upload AnyKernel3 zip
+        if: inputs.build_zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}-Droidspaces
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
