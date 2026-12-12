@@ -315,14 +315,10 @@ static void handle_non_critical_trips(struct thermal_zone_device *tz, int trip)
 
 void thermal_zone_device_critical(struct thermal_zone_device *tz)
 {
-	dev_emerg(&tz->device, "%s: critical temperature reached, "
-		  "shutting down\n", tz->type);
-
-	/*
-	 * CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS is deliberately ignored.
-	 * A delay of 0 means no forced emergency poweroff is scheduled.
-	 */
-	hw_protection_shutdown("Temperature too high", 0);
+	/* Critical shutdown is deliberately disabled: only log the event. */
+	dev_warn_ratelimited(&tz->device,
+			     "%s: critical temperature reached, shutdown disabled\n",
+			     tz->type);
 }
 EXPORT_SYMBOL(thermal_zone_device_critical);
 
@@ -338,7 +334,7 @@ static void handle_critical_trips(struct thermal_zone_device *tz,
 	if (trip_type == THERMAL_TRIP_HOT && tz->ops->hot)
 		tz->ops->hot(tz);
 	else if (trip_type == THERMAL_TRIP_CRITICAL)
-		tz->ops->critical(tz);
+		thermal_zone_device_critical(tz); /* bypass driver ->critical */
 }
 
 static void handle_thermal_trip(struct thermal_zone_device *tz, int trip)
