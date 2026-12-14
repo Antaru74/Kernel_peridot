@@ -73,12 +73,12 @@ void __weak (*pm_power_off)(void);
  *	reboot the system.  This is called when we know we are in
  *	trouble so this is our best effort to reboot.  This is
  *	safe to call in interrupt context.
+ *
+ *  DISABLED: Emergency restart has been turned off as requested.
  */
 void emergency_restart(void)
 {
-	kmsg_dump(KMSG_DUMP_EMERG);
-	system_state = SYSTEM_RESTART;
-	machine_emergency_restart();
+	/* Emergency restart disabled */
 }
 EXPORT_SYMBOL_GPL(emergency_restart);
 
@@ -840,9 +840,10 @@ static int __orderly_reboot(void)
 	ret = run_cmd(reboot_cmd);
 
 	if (ret) {
-		pr_warn("Failed to start orderly reboot: forcing the issue\n");
-		emergency_sync();
-		kernel_restart(NULL);
+		pr_warn("Failed to start orderly reboot: forcing the issue disabled\n");
+		/* Emergency reboot fallback disabled */
+		// emergency_sync();
+		// kernel_restart(NULL);
 	}
 
 	return ret;
@@ -855,15 +856,11 @@ static int __orderly_poweroff(bool force)
 	ret = run_cmd(poweroff_cmd);
 
 	if (ret && force) {
-		pr_warn("Failed to start orderly shutdown: forcing the issue\n");
+		pr_warn("Failed to start orderly shutdown: forcing the issue disabled\n");
 
-		/*
-		 * I guess this should try to kick off some daemon to sync and
-		 * poweroff asap.  Or not even bother syncing if we're doing an
-		 * emergency shutdown?
-		 */
-		emergency_sync();
-		kernel_power_off();
+		/* Emergency shutdown fallback disabled */
+		// emergency_sync();
+		// kernel_power_off();
 	}
 
 	return ret;
@@ -918,25 +915,12 @@ EXPORT_SYMBOL_GPL(orderly_reboot);
  *
  * This function is called in very critical situations to force
  * a kernel poweroff after a configurable timeout value.
+ * 
+ * DISABLED: Emergency poweroff work has been turned off as requested.
  */
 static void hw_failure_emergency_poweroff_func(struct work_struct *work)
 {
-	/*
-	 * We have reached here after the emergency shutdown waiting period has
-	 * expired. This means orderly_poweroff has not been able to shut off
-	 * the system for some reason.
-	 *
-	 * Try to shut down the system immediately using kernel_power_off
-	 * if populated
-	 */
-	pr_emerg("Hardware protection timed-out. Trying forced poweroff\n");
-	kernel_power_off();
-
-	/*
-	 * Worst of the worst case trigger emergency restart
-	 */
-	pr_emerg("Hardware protection shutdown failed. Trying emergency restart\n");
-	emergency_restart();
+	/* Emergency poweroff disabled */
 }
 
 static DECLARE_DELAYED_WORK(hw_failure_emergency_poweroff_work,
@@ -947,13 +931,13 @@ static DECLARE_DELAYED_WORK(hw_failure_emergency_poweroff_work,
  *
  * This may be called from any critical situation to trigger a system shutdown
  * after a given period of time. If time is negative this is not scheduled.
+ * 
+ * DISABLED: Emergency poweroff scheduling has been turned off as requested.
  */
 static void hw_failure_emergency_poweroff(int poweroff_delay_ms)
 {
-	if (poweroff_delay_ms <= 0)
-		return;
-	schedule_delayed_work(&hw_failure_emergency_poweroff_work,
-			      msecs_to_jiffies(poweroff_delay_ms));
+	/* Emergency poweroff disabled */
+	return;
 }
 
 /**
@@ -970,25 +954,13 @@ static void hw_failure_emergency_poweroff(int poweroff_delay_ms)
  * NOTE: The request is ignored if protection shutdown is already pending even
  * if the previous request has given a large timeout for forced shutdown.
  * Can be called from any context.
+ * 
+ * DISABLED: Hardware protection shutdown has been turned off as requested.
  */
 void hw_protection_shutdown(const char *reason, int ms_until_forced)
 {
-	static atomic_t allow_proceed = ATOMIC_INIT(1);
-
-	pr_emerg("HARDWARE PROTECTION shutdown (%s)\n", reason);
-
-	/* Shutdown should be initiated only once. */
-	if (!atomic_dec_and_test(&allow_proceed))
-		return;
-
-	trace_android_rvh_hw_protection_shutdown(reason);
-
-	/*
-	 * Queue a backup emergency shutdown in the event of
-	 * orderly_poweroff failure
-	 */
-	hw_failure_emergency_poweroff(ms_until_forced);
-	orderly_poweroff(true);
+	/* Emergency shutdown disabled */
+	return;
 }
 EXPORT_SYMBOL_GPL(hw_protection_shutdown);
 
