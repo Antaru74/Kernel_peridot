@@ -3,6 +3,13 @@
  *  linux/kernel/reboot.c
  *
  *  Copyright (C) 2013  Linus Torvalds
+ *
+ *  MODIFIED: Semua jalur EMERGENCY shutdown/reboot telah DINONAKTIFKAN.
+ *  - emergency_restart()      : stub kosong (tetap diekspor).
+ *  - hw_protection_shutdown() : stub kosong (tetap diekspor).
+ *  - hw_failure_emergency_poweroff* : DIHAPUS total (hindari -Wunused-function).
+ *  - __orderly_reboot/__orderly_poweroff : fallback darurat (emergency_sync +
+ *    kernel_restart/kernel_power_off) DIHAPUS; hanya mencoba perintah userspace.
  */
 
 #define pr_fmt(fmt)	"reboot: " fmt
@@ -74,11 +81,15 @@ void __weak (*pm_power_off)(void);
  *	trouble so this is our best effort to reboot.  This is
  *	safe to call in interrupt context.
  *
- *  DISABLED: Emergency restart has been turned off as requested.
+ *	!!! DISABLED !!!
+ *	Emergency reboot telah dinonaktifkan sesuai permintaan. Fungsi ini
+ *	dipertahankan (dan tetap diekspor) karena dipanggil dari file lain
+ *	(mis. panic path, arsitektur); isinya dibuat inert agar tidak ada
+ *	reboot paksa yang terjadi.
  */
 void emergency_restart(void)
 {
-	/* Emergency restart disabled */
+	/* Emergency restart disabled: do nothing. */
 }
 EXPORT_SYMBOL_GPL(emergency_restart);
 
@@ -833,35 +844,34 @@ static int run_cmd(const char *cmd)
 	return ret;
 }
 
+/*
+ * NOTE: Fallback EMERGENCY reboot (emergency_sync + kernel_restart) telah
+ * DINONAKTIFKAN. Jika /sbin/reboot gagal, sistem TIDAK dipaksa restart.
+ */
 static int __orderly_reboot(void)
 {
 	int ret;
 
 	ret = run_cmd(reboot_cmd);
 
-	if (ret) {
-		pr_warn("Failed to start orderly reboot: forcing the issue disabled\n");
-		/* Emergency reboot fallback disabled */
-		// emergency_sync();
-		// kernel_restart(NULL);
-	}
+	if (ret)
+		pr_warn("Failed to start orderly reboot: forced emergency reboot is DISABLED\n");
 
 	return ret;
 }
 
+/*
+ * NOTE: Fallback EMERGENCY poweroff (emergency_sync + kernel_power_off) telah
+ * DINONAKTIFKAN. Jika /sbin/poweroff gagal, sistem TIDAK dipaksa power-off.
+ */
 static int __orderly_poweroff(bool force)
 {
 	int ret;
 
 	ret = run_cmd(poweroff_cmd);
 
-	if (ret && force) {
-		pr_warn("Failed to start orderly shutdown: forcing the issue disabled\n");
-
-		/* Emergency shutdown fallback disabled */
-		// emergency_sync();
-		// kernel_power_off();
-	}
+	if (ret && force)
+		pr_warn("Failed to start orderly shutdown: forced emergency poweroff is DISABLED\n");
 
 	return ret;
 }
@@ -880,7 +890,8 @@ static DECLARE_WORK(poweroff_work, poweroff_work_func);
  * @force: force poweroff if command execution fails
  *
  * This may be called from any context to trigger a system shutdown.
- * If the orderly shutdown fails, it will force an immediate shutdown.
+ * NOTE: emergency/forced poweroff fallback telah DINONAKTIFKAN; jika
+ * perintah /sbin/poweroff gagal, tidak ada tindakan darurat.
  */
 void orderly_poweroff(bool force)
 {
@@ -901,7 +912,7 @@ static DECLARE_WORK(reboot_work, reboot_work_func);
  * orderly_reboot - Trigger an orderly system reboot
  *
  * This may be called from any context to trigger a system reboot.
- * If the orderly reboot fails, it will force an immediate reboot.
+ * NOTE: emergency/forced reboot fallback telah DINONAKTIFKAN.
  */
 void orderly_reboot(void)
 {
@@ -909,58 +920,40 @@ void orderly_reboot(void)
 }
 EXPORT_SYMBOL_GPL(orderly_reboot);
 
-/**
- * hw_failure_emergency_poweroff_func - emergency poweroff work after a known delay
- * @work: work_struct associated with the emergency poweroff function
+/*
+ * ============================================================================
+ *  EMERGENCY SHUTDOWN / REBOOT : DISABLED
+ * ============================================================================
  *
- * This function is called in very critical situations to force
- * a kernel poweroff after a configurable timeout value.
- * 
- * DISABLED: Emergency poweroff work has been turned off as requested.
+ *  Fungsi-fungsi berikut telah DIHAPUS TOTAL dari file ini:
+ *    - hw_failure_emergency_poweroff_func()   (work handler)
+ *    - hw_failure_emergency_poweroff_work     (delayed work)
+ *    - hw_failure_emergency_poweroff()        (scheduler)
+ *  Penghapusan ini WAJIB: jika hw_protection_shutdown() dibuat stub kosong,
+ *  fungsi-fungsi statis di atas tidak lagi dirujuk dan akan memicu
+ *  error: unused function 'hw_failure_emergency_poweroff'
+ *  [-Werror,-Wunused-function] saat build dengan -Werror.
  */
-static void hw_failure_emergency_poweroff_func(struct work_struct *work)
-{
-	/* Emergency poweroff disabled */
-}
-
-static DECLARE_DELAYED_WORK(hw_failure_emergency_poweroff_work,
-			    hw_failure_emergency_poweroff_func);
-
-/**
- * hw_failure_emergency_poweroff - Trigger an emergency system poweroff
- *
- * This may be called from any critical situation to trigger a system shutdown
- * after a given period of time. If time is negative this is not scheduled.
- * 
- * DISABLED: Emergency poweroff scheduling has been turned off as requested.
- */
-static void hw_failure_emergency_poweroff(int poweroff_delay_ms)
-{
-	/* Emergency poweroff disabled */
-	return;
-}
 
 /**
  * hw_protection_shutdown - Trigger an emergency system poweroff
  *
  * @reason:		Reason of emergency shutdown to be printed.
- * @ms_until_forced:	Time to wait for orderly shutdown before tiggering a
- *			forced shudown. Negative value disables the forced
- *			shutdown.
+ * @ms_until_forced:	TIMEOUT DIABAIKAN (emergency path dinonaktifkan).
  *
- * Initiate an emergency system shutdown in order to protect hardware from
- * further damage. Usage examples include a thermal protection or a voltage or
- * current regulator failures.
- * NOTE: The request is ignored if protection shutdown is already pending even
- * if the previous request has given a large timeout for forced shutdown.
- * Can be called from any context.
- * 
- * DISABLED: Hardware protection shutdown has been turned off as requested.
+ * !!! DISABLED !!!
+ * Fungsi ini kini menjadi stub inert. Tetap diekspor (EXPORT_SYMBOL_GPL)
+ * karena dipanggil oleh driver thermal/regulator dari file lain; menghapus
+ * simbolnya akan menyebabkan "undefined reference" saat link vmlinux.
+ * Tidak ada orderly_poweroff, tidak ada delayed work, tidak ada
+ * kernel_power_off()/emergency_restart() yang dijadwalkan.
  */
 void hw_protection_shutdown(const char *reason, int ms_until_forced)
 {
-	/* Emergency shutdown disabled */
-	return;
+	(void)ms_until_forced; /* unused: emergency timeout path disabled */
+
+	pr_emerg("HARDWARE PROTECTION shutdown request IGNORED (emergency shutdown disabled): %s\n",
+		 reason);
 }
 EXPORT_SYMBOL_GPL(hw_protection_shutdown);
 
@@ -1286,4 +1279,4 @@ static int __init reboot_ksysfs_init(void)
 }
 late_initcall(reboot_ksysfs_init);
 
-#endif
+#endif /* CONFIG_SYSFS */
