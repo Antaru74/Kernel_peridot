@@ -55,12 +55,22 @@ jobs:
         run: |
           echo "::group::Menyiapkan Swap Space 8GB"
           free -h
-          # Buat file swap 8GB (fallocate lebih cepat, dd sebagai fallback)
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          
+          # Coba beberapa metode untuk membuat swap file
+          echo "Membuat swap file dengan dd (lebih reliable)..."
+          sudo dd if=/dev/zero of=/swapfile bs=1M count=8192 status=progress
+          
+          # Set permission yang benar
           sudo chmod 600 /swapfile
+          
+          # Format sebagai swap
           sudo mkswap /swapfile
+          
+          # Aktifkan swap
           sudo swapon /swapfile
-          # Verifikasi swap aktif
+          
+          # Verifikasi
+          echo "Swap berhasil dikonfigurasi:"
           swapon --show
           free -h
           echo "::endgroup::"
