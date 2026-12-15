@@ -1,77 +1,28 @@
-name: Build Peridot Kernel
-
-# Taruh file ini di: .github/workflows/build-peridot-kernel.yml
-# Jalankan dari tab Actions -> "Build Peridot Kernel" -> Run workflow
+name: Build Latest GKI 6.1 (Peridot kABI-Safe)
 
 on:
   workflow_dispatch:
-    inputs:
-      kernel_repo:
-        description: "URL repo kernel"
-        default: "https://github.com/Antaru74/Kernel_peridot"
-      kernel_branch:
-        description: "Branch kernel"
-        default: "lineage-24.0"
-      defconfig:
-        description: "Defconfig (relatif terhadap arch/arm64/configs)"
-        default: "vendor/peridot_defconfig"
-      extra_configs:
-        description: "Fragment config tambahan, dipisah spasi (opsional)"
-        default: ""
-      build_zip:
-        description: "Buat juga zip AnyKernel3 (flash lewat recovery)"
-        type: boolean
-        default: true
-
-permissions:
-  contents: read
-
-env:
-  # Kalau NEUTRON_BUILD diganti, NEUTRON_SHA256 juga harus diganti
-  NEUTRON_BUILD: "30062026"
-  NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
-  KBUILD_BUILD_USER: Antaru74
-  KBUILD_BUILD_HOST: github-actions
-  GIT_TERMINAL_PROMPT: "0"
+  schedule:
+    - cron: '0 0 * * 1'
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
+  build-latest:
+    name: Build Latest GKI 6.1 (Auto-Update)
+    runs-on: ubuntu-22.04
+    env:
+      NEUTRON_BUILD: "30062026"
+      NEUTRON_SHA256: "b473a420d693a4e3bc71b56ec4283c0e3738f87d6ac37fa202bb0be5e0a07521"
+      KERNEL_DIR: "${{ github.workspace }}/common"
+      OUT_DIST: "${{ github.workspace }}/dist"
 
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force >/dev/null 2>&1 || true
-          df -h /
-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential bc bison flex patch pkg-config git git-lfs curl tar \
-            xz-utils zip unzip cpio rsync kmod perl python3 python-is-python3 \
-            libssl-dev libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
-            lz4 zstd device-tree-compiler file
-
-      - name: Clone kernel source
-        env:
-          KERNEL_REPO: ${{ inputs.kernel_repo }}
-          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-          # Opsional: isi secret KERNEL_TOKEN (PAT) kalau repo kernel private
-          KERNEL_TOKEN: ${{ secrets.KERNEL_TOKEN }}
-        run: |
           set -e
-          URL="$KERNEL_REPO"
-          if [ -n "${KERNEL_TOKEN:-}" ]; then
-            URL="${URL/https:\/\//https://x-access-token:${KERNEL_TOKEN}@}"
-          fi
-          # --depth=1 wajib: history kernel jutaan commit
-          git clone --depth=1 --single-branch --branch "$KERNEL_BRANCH" \
-            "$URL" "$GITHUB_WORKSPACE/kernel"
-          git -C "$GITHUB_WORKSPACE/kernel" log -1 --format='Commit: %h %s'
+          sudo apt-get update
+          sudo apt-get install -y git curl zstd tar bzip2 ca-certificates \
+            bc bison flex libssl-dev libelf-dev ccache patch python3
+          mkdir -p "${OUT_DIST}"
 
       - name: Cache Neutron clang
         id: clang-cache
@@ -110,107 +61,146 @@ jobs:
           "$CLANG_BIN" --version | head -n 3
           ls "$BIN_DIR" | grep -E '^(ld\.lld|llvm-ar|llvm-nm|llvm-objcopy|llvm-strip)$' || true
 
-      - name: Build Image
-        working-directory: kernel
-        env:
-          DEFCONFIG: ${{ inputs.defconfig }}
-          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
+      - name: Clone Latest Google ACK android14-6.1
         run: |
-          set -eo pipefail
-          export PATH="$CLANG_BIN_DIR:$PATH"
-          clang --version | head -n 1
+          set -euo pipefail
+          git clone --depth 1 -b android14-6.1 "https://android.googlesource.com/kernel/common" "${KERNEL_DIR}"
+          cd "${KERNEL_DIR}"
+          echo "Latest commit: $(git rev-parse --short HEAD)"
+          echo "Kernel Version: $(make kernelversion)"
 
-          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
-            echo "::error::arch/arm64/configs/$DEFCONFIG tidak ada"
-            exit 1
+      - name: Inject kABI-safe fragment & SYSVIPC Patch
+        run: |
+          set -uo pipefail
+          cd "${KERNEL_DIR}"
+          DEFCONFIG="arch/arm64/configs/gki_defconfig"
+
+          cat << 'FRAG_EOF' >> "${DEFCONFIG}"
+
+          # ===== Peridot Latest kABI-safe fragment =====
+          CONFIG_SYSVIPC=y
+          CONFIG_PID_NS=y
+          CONFIG_IPC_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_NET_NS=y
+          CONFIG_UTS_NS=y
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_CONNBYTES=y
+          CONFIG_MACVLAN=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          CONFIG_LTO=y
+          CONFIG_LTO_CLANG=y
+          CONFIG_LTO_CLANG_THIN=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          FRAG_EOF
+          echo "Fragment appended."
+
+          if ! grep -q 'default-const-init-var-unsafe' scripts/Makefile.extrawarn; then
+            printf '%s\n' \
+              '' \
+              'ifdef CONFIG_CC_IS_CLANG' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, default-const-init-var-unsafe)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, default-const-init-field-unsafe)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, uninitialized-const-pointer)' \
+              'KBUILD_CFLAGS += $(call cc-disable-warning, enum-enum-conversion)' \
+              'endif' >> scripts/Makefile.extrawarn
           fi
 
-          # Kernel 6.1+: hanya clang (LLVM=1), tanpa CROSS_COMPILE
-          ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
+          # Pindahkan sysvsem/sysvshm dari task_struct ke slot ANDROID_KABI_RESERVE 6-8
+          # (pakai Python, bukan patch, supaya tidak gagal karena tab/spasi atau nomor baris)
+          if python3 - <<'PY'
+          import re, sys
 
-          make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
-          echo "KVER=$(make "${ARGS[@]}" -s kernelversion)" >> "$GITHUB_ENV"
+          path = "include/linux/sched.h"
+          src = open(path, encoding="utf-8").read()
 
-          # Target "Image" saja: raw Image, tanpa modul / dtb / gz
-          make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          start = src.find("struct task_struct {")
+          if start < 0:
+              sys.exit("struct task_struct tidak ditemukan")
+          head, body = src[:start], src[start:]
 
-      - name: Collect Image
+          body, n_sem = re.subn(r"^[ \t]*struct sysv_sem[ \t]+sysvsem;[ \t]*\n", "", body, count=1, flags=re.M)
+          body, n_shm = re.subn(r"^[ \t]*struct sysv_shm[ \t]+sysvshm;[ \t]*\n", "", body, count=1, flags=re.M)
+
+          reserve = re.compile(
+              r"^[ \t]*ANDROID_KABI_RESERVE\(6\);[ \t]*\n"
+              r"[ \t]*ANDROID_KABI_RESERVE\(7\);[ \t]*\n"
+              r"[ \t]*ANDROID_KABI_RESERVE\(8\);[ \t]*\n",
+              re.M,
+          )
+          new_block = (
+              "#ifdef CONFIG_SYSVIPC\n"
+              "\tANDROID_KABI_USE(6, struct sysv_sem sysvsem);\n"
+              "\t_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);\n"
+              "#else\n"
+              "\tANDROID_KABI_RESERVE(6);\n"
+              "\tANDROID_KABI_RESERVE(7);\n"
+              "\tANDROID_KABI_RESERVE(8);\n"
+              "#endif\n"
+          )
+          body, n_rsv = reserve.subn(lambda m: new_block, body, count=1)
+
+          if (n_sem, n_shm, n_rsv) != (1, 1, 1):
+              sys.exit("pola tidak cocok: sem=%d shm=%d reserve=%d" % (n_sem, n_shm, n_rsv))
+
+          open(path, "w", encoding="utf-8").write(head + body)
+          print("sched.h dipatch: sysvsem/sysvshm -> slot KABI 6-8")
+          PY
+          then
+            echo "SYSVIPC kABI patch applied."
+          else
+            echo "WARNING: patch gagal -> matikan CONFIG_SYSVIPC (kABI-safe)"
+            sed -i 's/^CONFIG_SYSVIPC=y/# CONFIG_SYSVIPC is not set/g' "${DEFCONFIG}"
+          fi
+
+      - name: Build Kernel (Make + Neutron Clang)
         run: |
-          set -e
-          IMG="$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image"
-          test -s "$IMG"
-          mkdir -p dist
-          cp "$IMG" dist/Image
-          echo "SHORT_SHA=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "STAMP=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
-          file dist/Image
-          ls -lh dist/Image
-          sha256sum dist/Image | tee dist/Image.sha256
+          set -euo pipefail
+          cd "${KERNEL_DIR}"
+          CB="${CLANG_BIN_DIR}"
+          export PATH="${CB}:${PATH}"
 
-      - name: Upload Image artifact
+          # Array supaya KCFLAGS yang berisi spasi tidak terpecah jadi argumen make terpisah
+          MAKE_FLAGS=(
+            -j"$(nproc)" O=out ARCH=arm64 CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-
+            LD="${CB}/ld.lld" AR="${CB}/llvm-ar" NM="${CB}/llvm-nm"
+            OBJCOPY="${CB}/llvm-objcopy" OBJDUMP="${CB}/llvm-objdump" STRIP="${CB}/llvm-strip"
+            KCFLAGS="-Wno-default-const-init-var-unsafe -march=armv9.2-a+crypto+dotprod"
+            KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=gki-ci
+          )
+
+          echo "Running make gki_defconfig..."
+          make "${MAKE_FLAGS[@]}" gki_defconfig 2>&1 | tee "${OUT_DIST}/build.log"
+
+          echo "Running make Image Image.gz dtbs..."
+          make "${MAKE_FLAGS[@]}" Image Image.gz dtbs 2>&1 | tee -a "${OUT_DIST}/build.log"
+
+      - name: Verify & Upload Artifacts
+        run: |
+          set -uo pipefail
+          cd "${KERNEL_DIR}"
+          IMG="out/arch/arm64/boot/Image"
+          [ -s "${IMG}" ] || { echo "Build gagal: Image tidak ditemukan!"; exit 1; }
+          echo "Build Success!"
+          strings "${IMG}" | grep '^Linux version' | head -n 1 | tee "${OUT_DIST}/banner.txt"
+          cp out/.config "${OUT_DIST}/config.txt"
+
+      - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Image-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          name: Peridot-Latest-GKI6.1-Image-${{ github.run_number }}
           path: |
-            dist/Image
-            dist/Image.sha256
-          if-no-files-found: error
-
-      - name: Package AnyKernel3 zip
-        if: inputs.build_zip
-        run: |
-          set -e
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
-          cd ak3
-          rm -rf .git .github README.md
-          cp ../dist/Image Image
-
-          cat > anykernel.sh <<'EOF'
-          ### AnyKernel3 - peridot (POCO F6 / Redmi Turbo 3)
-
-          properties() { '
-          kernel.string=Peridot kernel by Antaru74
-          do.devicecheck=1
-          do.modules=0
-          do.systemless=0
-          do.cleanup=1
-          do.cleanuponabort=0
-          device.name1=peridot
-          supported.versions=
-          supported.patchlevels=
-          supported.vendorpatchlevels=
-          '; } # end properties
-
-          # Hanya ganti kernel di partisi boot, ramdisk tidak diubah
-          BLOCK=boot;
-          IS_SLOT_DEVICE=auto;
-          RAMDISK_COMPRESSION=auto;
-          PATCH_VBMETA_FLAG=auto;
-          block=boot;
-          is_slot_device=auto;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
-
-          . tools/ak3-core.sh;
-
-          split_boot;
-          flash_boot;
-          EOF
-
-          zip -r9 "../dist/Peridot-Kernel-${KVER}-${STAMP}.zip" . -x '*.placeholder'
-
-      - name: Upload AnyKernel3 zip
-        if: inputs.build_zip
-        uses: actions/upload-artifact@v4
-        with:
-          name: AnyKernel3-peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}
-          path: dist/*.zip
-          if-no-files-found: error
-
-      - name: Upload build log (on failure)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+            common/out/arch/arm64/boot/Image
+            common/out/arch/arm64/boot/Image.gz
+            dist/banner.txt
+            dist/config.txt
+          retention-days: 30
+          compression-level: 9
