@@ -1,4 +1,4 @@
-name: Build Peridot Kernel
+name: Build Peridot Kernel default
 
 # Taruh file ini di: .github/workflows/build-peridot-kernel.yml
 # Jalankan dari tab Actions -> "Build Peridot Kernel" -> Run workflow
