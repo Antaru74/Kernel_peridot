@@ -1,0 +1,167 @@
+diff --git a/kernel/sched/cass.c b/kernel/sched/cass.c
+new file mode 100644
+index 0000000..4690b9a
+--- /dev/null
++++ b/kernel/sched/cass.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * CASS-style task placement for android14-6.1.
++ *
++ * The idea comes from the Capacity Aware Superset Scheduler by Sultan Alsawaf.
++ * This is a small re-implementation of that idea for 6.1, not his cass.c.
++ *
++ * #included near the end of kernel/sched/fair.c so it can use the static
++ * helpers there. It changes no struct layout and exports no symbol.
++ *
++ * Off by default. Enable at runtime with
++ *     echo 1 > /sys/module/kernel/parameters/sched_cass
++ * or with the boot parameter sched_cass=1. While enabled, CFS placement
++ * bypasses select_task_rq_fair(), including EAS and the vendor (WALT) hook.
++ */
++#ifdef CONFIG_SMP
++
++#include <linux/moduleparam.h>
++
++/* Relative utilisation is compared in steps of 1/8 of a CPU. */
++#define CASS_UTIL_STEP	(SCHED_CAPACITY_SCALE / 8)
++
++static bool sched_cass __read_mostly;
++core_param(sched_cass, sched_cass, bool, 0644);
++
++struct cass_cand {
++	int cpu;
++	unsigned long orig;	/* original capacity */
++	unsigned long cap;	/* capacity left for CFS */
++	unsigned long util;	/* utilisation relative to cap */
++	unsigned int exit_lat;	/* idle exit latency, 0 if busy */
++	bool fits;
++	bool idle;
++};
++
++static void cass_fill(struct cass_cand *c, struct task_struct *p, int cpu,
++		      unsigned long p_util, unsigned long uc_min, bool sync)
++{
++	struct rq *rq = cpu_rq(cpu);
++	struct cpuidle_state *state;
++	unsigned long used, util;
++
++	c->cpu = cpu;
++	c->orig = capacity_orig_of(cpu);
++
++	/* What RT, deadline and thermal pressure leave to CFS. */
++	used = READ_ONCE(rq->avg_rt.util_avg) +
++	       READ_ONCE(rq->avg_dl.util_avg) +
++	       arch_scale_thermal_pressure(cpu);
++	c->cap = used < c->orig ? c->orig - used : 1;
++
++	util = cpu_util_without(cpu, p);
++	c->idle = available_idle_cpu(cpu);
++
++	/* A sync waker is about to sleep: discount it if it is alone. */
++	if (sync && cpu == smp_processor_id() && rq->nr_running == 1 &&
++	    rq->cfs.h_nr_running == 1) {
++		util -= min(util, task_util(current));
++		c->idle = true;
++	}
++
++	c->exit_lat = 0;
++	if (c->idle) {
++		state = idle_get_state(rq);
++		if (state)
++			c->exit_lat = state->exit_latency;
++	}
++
++	util += p_util;
++	c->fits = c->orig >= uc_min && fits_capacity(util, c->cap);
++	c->util = util * SCHED_CAPACITY_SCALE / c->cap;
++}
++
++/* Is candidate @a a better choice than @b? */
++static bool cass_better(const struct cass_cand *a, const struct cass_cand *b,
++			int prev_cpu, int this_cpu, bool sync)
++{
++	/* Satisfies uclamp_min and still has headroom. */
++	if (a->fits != b->fits)
++		return a->fits;
++
++	if (a->idle != b->idle)
++		return a->idle;
++
++	if (a->util / CASS_UTIL_STEP != b->util / CASS_UTIL_STEP)
++		return a->util < b->util;
++
++	/* Shallowest idle state. */
++	if (a->exit_lat != b->exit_lat)
++		return a->exit_lat < b->exit_lat;
++
++	if (sync && (a->cpu == this_cpu) != (b->cpu == this_cpu))
++		return a->cpu == this_cpu;
++
++	if ((a->cpu == prev_cpu) != (b->cpu == prev_cpu))
++		return a->cpu == prev_cpu;
++
++	if (cpus_share_cache(a->cpu, prev_cpu) !=
++	    cpus_share_cache(b->cpu, prev_cpu))
++		return cpus_share_cache(a->cpu, prev_cpu);
++
++	/* All else equal, take the smaller core. */
++	return a->orig < b->orig;
++}
++
++static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync)
++{
++	struct cass_cand best = { .cpu = -1 }, cur;
++	unsigned long p_util = task_util_est(p);
++	unsigned long uc_min = 0;
++	int this_cpu = smp_processor_id();
++	int cpu;
++
++#ifdef CONFIG_UCLAMP_TASK
++	uc_min = uclamp_eff_value(p, UCLAMP_MIN);
++	p_util = max(p_util, uc_min);
++	p_util = min_t(unsigned long, p_util,
++		       uclamp_eff_value(p, UCLAMP_MAX));
++#endif
++
++	rcu_read_lock();
++	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
++		cass_fill(&cur, p, cpu, p_util, uc_min, sync);
++		if (best.cpu < 0 ||
++		    cass_better(&cur, &best, prev_cpu, this_cpu, sync))
++			best = cur;
++	}
++	rcu_read_unlock();
++
++	return best.cpu >= 0 ? best.cpu : prev_cpu;
++}
++
++static int cass_select_task_rq_fair(struct task_struct *p, int prev_cpu,
++				    int wake_flags)
++{
++	bool sync;
++
++	if (!READ_ONCE(sched_cass))
++		return select_task_rq_fair(p, prev_cpu, wake_flags);
++
++	/* A new task has no PELT history to sync. */
++	if (!(wake_flags & WF_FORK))
++		sync_entity_load_avg(&p->se);
++
++	sync = (wake_flags & WF_SYNC) && !(current->flags & PF_EXITING);
++
++	return cass_best_cpu(p, prev_cpu, sync);
++}
++
++#endif /* CONFIG_SMP */
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -12000,2 +12000,4 @@
+  */
++#include "cass.c"
++
+ DEFINE_SCHED_CLASS(fair) = {
+@@ -12020,1 +12022,1 @@
+-	.select_task_rq		= select_task_rq_fair,
++	.select_task_rq		= cass_select_task_rq_fair,
