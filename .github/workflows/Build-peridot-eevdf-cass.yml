@@ -110,6 +110,133 @@ jobs:
           [ -n "$CLANG_BIN" ] || { echo "::error::bin/clang tidak ditemukan"; exit 1; }
           echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
 
+      - name: Cek patch EEVDF / CASS cocok
+        working-directory: kernel
+        env:
+          EEVDF: ${{ inputs.eevdf }}
+          CASS: ${{ inputs.cass }}
+          # EEVDF 0001-0005, dikunci pada satu commit
+          EEVDF_REPO: https://github.com/OgayCn/Kernel-Action
+          EEVDF_REF: 55e3284920fc894114cf42c0103e018164ba8320
+          CASS_PATCH: ${{ github.workspace }}/ci/.github/workflows/cass.patch
+          PATCH_OUT: ${{ github.workspace }}/dist/sched-backport.patch
+        run: |
+          set -euo pipefail
+          # Hunk yang ditolak hanya dipasang kalau isinya tambahan murni
+          # dan baris sesudahnya ada tepat satu kali di file tujuan.
+          cat > /tmp/fix_rej.py <<'PY'
+          import pathlib, re, sys
+
+          rejs = [p for p in pathlib.Path(".").rglob("*.rej") if p.parts[0] != "out"]
+          if not rejs:
+              sys.exit("patch gagal tanpa file .rej")
+
+          def hunks(path):
+              hunk = None
+              for line in path.read_text().split("\n")[1:]:
+                  if line.startswith("@@"):
+                      if hunk:
+                          yield hunk
+                      hunk = [line]
+                  elif hunk and line[:1] in (" ", "+", "-"):
+                      hunk.append(line)
+              if hunk:
+                  yield hunk
+
+          failed = False
+          for rej in rejs:
+              target = pathlib.Path(str(rej)[:-4])
+              for head, *body in hunks(rej):
+                  src = target.read_text().split("\n")
+                  plus = [i for i, l in enumerate(body) if l[0] == "+"]
+                  spots, why = [], None
+                  if any(l[0] == "-" for l in body):
+                      why = "hunk menghapus baris"
+                  elif not plus or plus[-1] - plus[0] + 1 != len(plus):
+                      why = "tambahan tidak satu blok"
+                  else:
+                      after = [l[1:] for l in body[plus[-1] + 1:] if l[1:].strip()]
+                      spots = [i for i, l in enumerate(src) if after and l == after[0]]
+                      if len(spots) != 1:
+                          why = f"baris patokan cocok {len(spots)} kali"
+                  # fork.c: sisipan harus tepat sebelum sched_fork(), sesudah
+                  # init bpf_storage, dan jalur gagalnya sama dengan sched_fork.
+                  if not why and str(target) == "kernel/fork.c":
+                      block = "\n".join(body[i][1:] for i in plus)
+                      bad = set(re.findall(r"goto\s+(\w+)", block))
+                      bad -= {"bad_fork_cleanup_policy"}
+                      ok = ("/* Perform scheduler related setup",
+                            "retval = sched_fork(")
+                      if not after[0].strip().startswith(ok):
+                          why = "posisi sisipan bukan di depan sched_fork"
+                      elif bad:
+                          why = f"label goto tidak cocok: {sorted(bad)}"
+                  if why:
+                      failed = True
+                      at = int(re.search(r"\+(\d+)", head).group(1))
+                      print(f"== TIDAK BISA: {target}: {why}")
+                      print("\n".join([head, *body]))
+                      print(f"== isi {target} di tree ini:")
+                      for n in range(max(at - 15, 0), min(at + 15, len(src))):
+                          print(f"{n + 1:5}  {src[n]}")
+                      continue
+                  block = [body[i][1:] for i in plus]
+                  at = spots[0]
+                  src[at:at] = block
+                  target.write_text("\n".join(src))
+                  print(f"== DIPASANG lewat patokan: {target}")
+                  for n in range(max(at - 8, 0), min(at + len(block) + 4, len(src))):
+                      mark = "+" if at <= n < at + len(block) else " "
+                      print(f"{n + 1:5} {mark} {src[n]}")
+              if not failed:
+                  rej.unlink()
+          sys.exit(1 if failed else 0)
+          PY
+          grep -q '^VERSION = 6$' Makefile && grep -q '^PATCHLEVEL = 1$' Makefile ||
+            { echo "::error::Kernel harus 6.1.y"; exit 1; }
+
+          if [ "$EEVDF" = true ]; then
+            tmp=$(mktemp -d)
+            git -C "$tmp" init -q
+            git -C "$tmp" fetch -q --depth=1 "$EEVDF_REPO" "$EEVDF_REF"
+            git -C "$tmp" checkout -q FETCH_HEAD
+            shopt -s nullglob
+            patches=("$tmp"/patches/eevdf/000[1-5]*.patch)
+            [ "${#patches[@]}" -eq 5 ] ||
+              { echo "::error::Harus ada 5 patch EEVDF, ketemu ${#patches[@]}"; exit 1; }
+            for p in "${patches[@]}"; do
+              echo "== $(basename "$p")"
+              if git apply --check "$p" 2>/dev/null; then
+                git apply "$p"
+              else
+                git apply --reject "$p" || true
+                python3 /tmp/fix_rej.py ||
+                  { echo "::error::$(basename "$p") tidak cocok dengan tree ini"; exit 1; }
+              fi
+            done
+          fi
+
+          if [ "$CASS" = true ]; then
+            [ -f "$CASS_PATCH" ] ||
+              { echo "::error::cass.patch tidak ada di .github/workflows/"; exit 1; }
+            git apply --verbose --unidiff-zero --ignore-whitespace "$CASS_PATCH"
+            grep -q '^#include "cass.c"$' kernel/sched/fair.c
+            grep -q 'cass_select_task_rq_fair,' kernel/sched/fair.c
+          fi
+
+          mkdir -p "$(dirname "$PATCH_OUT")"
+          git ls-files -z --others --exclude-standard -- . ':(exclude)out' |
+            xargs -0 -r git add -N --
+          git diff --binary -- . ':(exclude)out' > "$PATCH_OUT"
+
+          # Kembalikan ke source asli untuk build pembanding
+          if [ -s "$PATCH_OUT" ]; then
+            git apply -R "$PATCH_OUT"
+            git reset -q
+            [ -z "$(git status --porcelain --untracked-files=no)" ] ||
+              { echo "::error::source tidak kembali bersih"; exit 1; }
+          fi
+
       - name: Configure (+ baseline build untuk cek KMI)
         working-directory: kernel
         env:
@@ -129,58 +256,13 @@ jobs:
             test -s "$GITHUB_WORKSPACE/base.symvers"
           fi
 
-      - name: Apply EEVDF / CASS
-        working-directory: kernel
-        env:
-          EEVDF: ${{ inputs.eevdf }}
-          CASS: ${{ inputs.cass }}
-          # EEVDF 0001-0005, dikunci pada satu commit
-          EEVDF_REPO: https://github.com/OgayCn/Kernel-Action
-          EEVDF_REF: 55e3284920fc894114cf42c0103e018164ba8320
-          CASS_PATCH: ${{ github.workspace }}/ci/.github/workflows/cass.patch
-          PATCH_OUT: ${{ github.workspace }}/dist/sched-backport.patch
-        run: |
-          set -euo pipefail
-          grep -q '^VERSION = 6$' Makefile && grep -q '^PATCHLEVEL = 1$' Makefile ||
-            { echo "::error::Kernel harus 6.1.y"; exit 1; }
-
-          if [ "$EEVDF" = true ]; then
-            tmp=$(mktemp -d)
-            git -C "$tmp" init -q
-            git -C "$tmp" fetch -q --depth=1 "$EEVDF_REPO" "$EEVDF_REF"
-            git -C "$tmp" checkout -q FETCH_HEAD
-            shopt -s nullglob
-            patches=("$tmp"/patches/eevdf/000[1-5]*.patch)
-            [ "${#patches[@]}" -eq 5 ] ||
-              { echo "::error::Harus ada 5 patch EEVDF, ketemu ${#patches[@]}"; exit 1; }
-            for p in "${patches[@]}"; do
-              echo "== $(basename "$p")"
-              if ! git apply --check "$p"; then
-                git apply --reject --verbose "$p" || true
-                echo "::error::$(basename "$p") tidak cocok dengan tree ini"
-                exit 1
-              fi
-              git apply "$p"
-            done
-          fi
-
-          if [ "$CASS" = true ]; then
-            [ -f "$CASS_PATCH" ] ||
-              { echo "::error::cass.patch tidak ada di .github/workflows/"; exit 1; }
-            git apply --verbose --unidiff-zero --ignore-whitespace "$CASS_PATCH"
-            grep -q '^#include "cass.c"$' kernel/sched/fair.c
-            grep -q 'cass_select_task_rq_fair,' kernel/sched/fair.c
-          fi
-
-          mkdir -p "$(dirname "$PATCH_OUT")"
-          git ls-files -z --others --exclude-standard -- . ':(exclude)out' |
-            xargs -0 -r git add -N --
-          git diff --binary -- . ':(exclude)out' > "$PATCH_OUT"
-
       - name: Build patched Image
         working-directory: kernel
+        env:
+          PATCH: ${{ github.workspace }}/dist/sched-backport.patch
         run: |
           set -eo pipefail
+          if [ -s "$PATCH" ]; then git apply "$PATCH"; fi
           ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
           make "${ARGS[@]}" olddefconfig
           make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
