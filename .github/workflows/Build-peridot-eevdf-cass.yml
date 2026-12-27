@@ -120,6 +120,8 @@ jobs:
           EEVDF_REF: 55e3284920fc894114cf42c0103e018164ba8320
           CASS_PATCH: ${{ github.workspace }}/ci/.github/workflows/cass.patch
           PATCH_OUT: ${{ github.workspace }}/dist/sched-backport.patch
+          DEFCONFIG: ${{ inputs.defconfig }}
+          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
         run: |
           set -euo pipefail
           # Hunk yang ditolak hanya dipasang kalau isinya tambahan murni
@@ -192,6 +194,47 @@ jobs:
                   rej.unlink()
           sys.exit(1 if failed else 0)
           PY
+
+          # Penyesuaian fair.c untuk tree tanpa hook before_pick_task_fair_v2
+          cat > /tmp/compat.py <<'PY'
+          import pathlib, sys
+
+          path = pathlib.Path("kernel/sched/fair.c")
+          src = path.read_text()
+          HOOK = "trace_android_rvh_before_pick_task_fair_v2("
+
+          def add(before, line, after, what):
+              global src
+              n = src.count(before + after)
+              if n != 1:
+                  sys.exit(f"::error::kompatibilitas fair.c: {what} cocok {n} kali")
+              src = src.replace(before + after, before + line + after)
+
+          if sys.argv[1] == "pre":
+              if HOOK in src:
+                  sys.exit("::error::tree sudah punya hook _v2, shim tidak diperlukan")
+              add("\tbool repick = false;\n\n",
+                  "\t" + HOOK + "rq, &p, &se, prev, rf);\n",
+                  "again:\n\tif (!sched_fair_runnable(rq))\n", "again:")
+              add("\t\tgoto simple;\n\n",
+                  "\tif (p)\n\t\tgoto put_prev_set_next;\n",
+                  "\t/*\n\t * Because of the set_next_buddy()", "komentar buddy")
+              add("false, prev);\n\t}\n",
+                  "put_prev_set_next:\n",
+                  "\t/*\n\t * Since we haven't yet done put_prev_entity", "label")
+          else:
+              # The hook does not exist in this tree: drop every call to it.
+              out = []
+              for line in src.split("\n"):
+                  if line.strip().startswith(HOOK):
+                      prev = out[-1].rstrip()
+                      if not line.rstrip().endswith(";") or prev.endswith((")", "else")):
+                          sys.exit("::error::panggilan hook _v2 tidak bisa dibuang aman")
+                      continue
+                  out.append(line)
+              src = "\n".join(out)
+          path.write_text(src)
+          PY
           grep -q '^VERSION = 6$' Makefile && grep -q '^PATCHLEVEL = 1$' Makefile ||
             { echo "::error::Kernel harus 6.1.y"; exit 1; }
 
@@ -204,6 +247,14 @@ jobs:
             patches=("$tmp"/patches/eevdf/000[1-5]*.patch)
             [ "${#patches[@]}" -eq 5 ] ||
               { echo "::error::Harus ada 5 patch EEVDF, ketemu ${#patches[@]}"; exit 1; }
+            mkdir -p "$GITHUB_WORKSPACE/eevdf-patches"
+            cp "${patches[@]}" "$GITHUB_WORKSPACE/eevdf-patches/"
+            shim=false
+            if ! grep -q 'trace_android_rvh_before_pick_task_fair_v2(' kernel/sched/fair.c; then
+              shim=true
+              python3 /tmp/compat.py pre
+            fi
+
             for p in "${patches[@]}"; do
               echo "== $(basename "$p")"
               if git apply --check "$p" 2>/dev/null; then
@@ -214,6 +265,8 @@ jobs:
                   { echo "::error::$(basename "$p") tidak cocok dengan tree ini"; exit 1; }
               fi
             done
+            # Dibuang setelah semua patch masuk, supaya konteks 0003-0005 utuh
+            if [ "$shim" = true ]; then python3 /tmp/compat.py post; fi
           fi
 
           if [ "$CASS" = true ]; then
@@ -228,6 +281,12 @@ jobs:
           git ls-files -z --others --exclude-standard -- . ':(exclude)out' |
             xargs -0 -r git add -N --
           git diff --binary -- . ':(exclude)out' > "$PATCH_OUT"
+
+          # Compile scheduler saja dulu, supaya error ketahuan sebelum build penuh
+          CHECK=(O="$RUNNER_TEMP/out-check" ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
+          make "${CHECK[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
+          make "${CHECK[@]}" kernel/sched/ kernel/fork.o 2>&1 | tee "$GITHUB_WORKSPACE/build-check.log"
+          rm -rf "$RUNNER_TEMP/out-check"
 
           # Kembalikan ke source asli untuk build pembanding
           if [ -s "$PATCH_OUT" ]; then
@@ -356,4 +415,6 @@ jobs:
           path: |
             build*.log
             kernel/**/*.rej
+            eevdf-patches/*
+            dist/sched-backport.patch
           if-no-files-found: ignore
