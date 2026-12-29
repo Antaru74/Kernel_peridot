@@ -307,12 +307,6 @@ static void monitor_thermal_zone(struct thermal_zone_device *tz)
 		thermal_zone_device_set_polling(tz, tz->polling_delay_jiffies);
 }
 
-static void handle_non_critical_trips(struct thermal_zone_device *tz, int trip)
-{
-	tz->governor ? tz->governor->throttle(tz, trip) :
-		       def_governor->throttle(tz, trip);
-}
-
 void thermal_zone_device_critical(struct thermal_zone_device *tz)
 {
 	/* Critical shutdown is deliberately disabled: only log the event. */
@@ -321,52 +315,6 @@ void thermal_zone_device_critical(struct thermal_zone_device *tz)
 			     tz->type);
 }
 EXPORT_SYMBOL(thermal_zone_device_critical);
-
-static void handle_critical_trips(struct thermal_zone_device *tz,
-				  int trip, int trip_temp, enum thermal_trip_type trip_type)
-{
-	/* If we have not crossed the trip_temp, we do not care. */
-	if (trip_temp <= 0 || tz->temperature < trip_temp)
-		return;
-
-	trace_thermal_zone_trip(tz, trip, trip_type);
-
-	if (trip_type == THERMAL_TRIP_HOT && tz->ops->hot)
-		tz->ops->hot(tz);
-	else if (trip_type == THERMAL_TRIP_CRITICAL)
-		thermal_zone_device_critical(tz); /* bypass driver ->critical */
-}
-
-static void handle_thermal_trip(struct thermal_zone_device *tz, int trip)
-{
-	enum thermal_trip_type type;
-	int trip_temp, hyst = 0;
-
-	/* Ignore disabled trip points */
-	if (test_bit(trip, &tz->trips_disabled))
-		return;
-
-	tz->ops->get_trip_temp(tz, trip, &trip_temp);
-	tz->ops->get_trip_type(tz, trip, &type);
-	if (tz->ops->get_trip_hyst)
-		tz->ops->get_trip_hyst(tz, trip, &hyst);
-
-	if (tz->last_temperature != THERMAL_TEMP_INVALID) {
-		if (tz->last_temperature < trip_temp &&
-		    tz->temperature >= trip_temp)
-			thermal_notify_tz_trip_up(tz->id, trip,
-						  tz->temperature);
-		if (tz->last_temperature >= trip_temp &&
-		    tz->temperature < (trip_temp - hyst))
-			thermal_notify_tz_trip_down(tz->id, trip,
-						    tz->temperature);
-	}
-
-	if (type == THERMAL_TRIP_CRITICAL || type == THERMAL_TRIP_HOT)
-		handle_critical_trips(tz, trip, trip_temp, type);
-	else
-		handle_non_critical_trips(tz, trip);
-}
 
 static void update_temperature(struct thermal_zone_device *tz)
 {
@@ -453,8 +401,6 @@ int thermal_zone_device_is_enabled(struct thermal_zone_device *tz)
 void thermal_zone_device_update(struct thermal_zone_device *tz,
 				enum thermal_notify_event event)
 {
-	int count;
-
 	if (atomic_read(&in_suspend))
 		return;
 
@@ -473,8 +419,7 @@ void thermal_zone_device_update(struct thermal_zone_device *tz,
 
 	tz->notify_event = event;
 
-	for (count = 0; count < tz->num_trips; count++)
-		handle_thermal_trip(tz, count);
+	/* Thermal disabled: trip points are not processed. */
 
 	monitor_thermal_zone(tz);
 
@@ -898,6 +843,9 @@ __thermal_cooling_device_register(struct device_node *np,
 		kfree(cdev->type);
 		goto out_ida_remove;
 	}
+
+	/* Thermal disabled: only state 0 (no throttling) is allowed. */
+	cdev->max_state = 0;
 
 	thermal_cooling_device_setup_sysfs(cdev);
 
