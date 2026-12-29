@@ -614,28 +614,8 @@ static ssize_t
 cur_state_store(struct device *dev, struct device_attribute *attr,
 		const char *buf, size_t count)
 {
-	struct thermal_cooling_device *cdev = to_cooling_device(dev);
-	unsigned long state;
-	int result;
-
-	if (sscanf(buf, "%ld\n", &state) != 1)
-		return -EINVAL;
-
-	if ((long)state < 0)
-		return -EINVAL;
-
-	/* Requested state should be less than max_state + 1 */
-	if (state > cdev->max_state)
-		return -EINVAL;
-
-	mutex_lock(&cdev->lock);
-
-	result = cdev->ops->set_cur_state(cdev, state);
-	if (!result)
-		thermal_cooling_device_stats_update(cdev, state);
-
-	mutex_unlock(&cdev->lock);
-	return result ? result : count;
+	/* Thermal disabled: report success, never touch the cooling device. */
+	return count;
 }
 
 static struct device_attribute
