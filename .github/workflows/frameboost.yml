@@ -75,12 +75,6 @@ jobs:
             libssl-dev libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
             lz4 zstd device-tree-compiler file
 
-      - name: Ambil patch dari repo ini
-        uses: actions/checkout@v4
-        with:
-          path: ci
-          sparse-checkout: .github/workflows
-
       - name: Clone kernel source
         env:
           KERNEL_REPO: ${{ inputs.kernel_repo }}
@@ -126,6 +120,7 @@ jobs:
 
       # Logika patch identik dengan final2.yml, TANPA reverse-patch di akhir:
       # modul dibangun di atas tree yang sudah terpatch.
+      # Patch CASS/NET dibaca dari dalam clone kernel (repo kernel tetap bersih).
       - name: Terapkan patch EEVDF / CASS / NET
         working-directory: kernel
         env:
@@ -134,7 +129,7 @@ jobs:
           NET: ${{ inputs.net_patch }}
           EEVDF_REPO: https://github.com/OgayCn/Kernel-Action
           EEVDF_REF: 55e3284920fc894114cf42c0103e018164ba8320
-          CASS_PATCH: ${{ github.workspace }}/ci/.github/workflows/cass.patch
+          CASS_PATCH: ${{ github.workspace }}/kernel/.github/workflows/cass.patch
           PATCH_OUT: ${{ github.workspace }}/dist/sched-backport.patch
           DEFCONFIG: ${{ inputs.defconfig }}
           EXTRA_CONFIGS: ${{ inputs.extra_configs }}
@@ -279,7 +274,7 @@ jobs:
 
           if [ "$CASS" = true ]; then
             [ -f "$CASS_PATCH" ] ||
-              { echo "::error::cass.patch tidak ada di .github/workflows/"; exit 1; }
+              { echo "::error::cass.patch tidak ada di kernel/.github/workflows/"; exit 1; }
             git apply --verbose --unidiff-zero --ignore-whitespace "$CASS_PATCH"
             grep -q '^#include "cass.c"$' kernel/sched/fair.c
             grep -q 'cass_select_task_rq_fair,' kernel/sched/fair.c
@@ -287,9 +282,9 @@ jobs:
 
           if [ "$NET" = true ]; then
             shopt -s nullglob
-            net=("$GITHUB_WORKSPACE"/ci/.github/workflows/peridot-6?1-bbr3-bbrplus-cake.patch)
+            net=("$GITHUB_WORKSPACE"/kernel/.github/workflows/peridot-6?1-bbr3-bbrplus-cake.patch)
             [ "${#net[@]}" -eq 1 ] ||
-              { echo "::error::patch BBR3/CAKE harus ada satu di .github/workflows/"; exit 1; }
+              { echo "::error::patch BBR3/CAKE harus ada satu di kernel/.github/workflows/"; exit 1; }
             git apply --verbose "${net[0]}"
           fi
 
@@ -311,7 +306,7 @@ jobs:
           make "${CHECK[@]}" "${TARGETS[@]}" 2>&1 | tee "$GITHUB_WORKSPACE/build-check.log"
           rm -rf "$RUNNER_TEMP/out-check"
 
-      - name: Configure + build Image (penghasil Module.symvers)
+      - name: Configure + build Image (penghasil symvers)
         working-directory: kernel
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
@@ -337,8 +332,13 @@ jobs:
               { echo "::error::fq_codel tidak jadi default"; exit 1; }
           fi
           make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          # PERBAIKAN: kbuild tree ini menghasilkan vmlinux.symvers, bukan
+          # Module.symvers. Sediakan keduanya agar build.sh OPlus & build M= jalan.
+          if [ ! -s out/Module.symvers ] && [ -s out/vmlinux.symvers ]; then
+            cp out/vmlinux.symvers out/Module.symvers
+          fi
           test -s out/Module.symvers ||
-            { echo "::error::Module.symvers tidak dihasilkan"; exit 1; }
+            { echo "::error::Module.symvers/vmlinux.symvers tidak dihasilkan"; exit 1; }
 
       - name: Siapkan walt-extra.symvers (build sched-walt bila =m)
         working-directory: kernel
@@ -953,6 +953,14 @@ jobs:
           test -s "$ZIP"
           sha256sum "$ZIP" | tee "$ZIP.sha256"
 
+      - name: Arsipkan sumber frameboost + kode buatan runner
+        run: |
+          set -euo pipefail
+          tar --exclude='.git' -czf dist/oplus-frameboost-src.tar.gz -C oplus .
+          cp kernel/out/oplus-stage/fb/kernel/oplus_cpu/fbg_ctrl/oplus_fbg_ctrl.c dist/ || true
+          cp ksu-module/bin/fbd.sh dist/ || true
+          sha256sum dist/oplus-frameboost-src.tar.gz > dist/oplus-frameboost-src.tar.gz.sha256
+
       - name: Upload module KernelSU
         uses: actions/upload-artifact@v4
         with:
@@ -971,6 +979,17 @@ jobs:
           path: |
             oplus/dist/*.ko
             extra-ko/*.ko
+          if-no-files-found: warn
+
+      - name: Upload sumber frameboost
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameboost-sources-${{ env.SHORT_SHA }}
+          path: |
+            dist/oplus-frameboost-src.tar.gz
+            dist/oplus-frameboost-src.tar.gz.sha256
+            dist/oplus_fbg_ctrl.c
+            dist/fbd.sh
           if-no-files-found: warn
 
       - name: Upload log (kalau gagal)
