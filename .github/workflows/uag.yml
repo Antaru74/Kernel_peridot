@@ -1,4 +1,4 @@
-name: Build Peridot EEVDF CASS TCP Codel
+name: Build Peridot EEVDF CASS TCP Codel UAG
 
 on:
   workflow_dispatch:
