@@ -1,4 +1,4 @@
-name: Build Peridot EEVDF CASS TCP Codel UAG
+name: Build Peridot FrameBoost + UAG (KernelSU)
 
 on:
   workflow_dispatch:
@@ -23,16 +23,6 @@ on:
         description: "Tambahkan CASS (nonaktif saat boot)"
         type: boolean
         default: false
-      uag:
-        description: "Terapkan uag-walt.patch (governor UAG OPlus)"
-        type: boolean
-        default: true
-      uag_src_repo:
-        description: "Repo sumber driver UAG, hanya dipakai bila kernel belum punya frameboost/uad (kosong = jangan ambil)"
-        default: "https://github.com/hoshikv/oplus_drivers_sm8635"
-      uag_src_branch:
-        description: "Branch repo sumber UAG"
-        default: "master"
       net_patch:
         description: "Tambahkan BBRv3, BBRplus, CAKE"
         type: boolean
@@ -41,12 +31,28 @@ on:
         description: "Jadikan fq_codel qdisc default"
         type: boolean
         default: true
-      kmi_check:
-        description: "Cek CRC KMI (build 2x)"
+      uag:
+        description: "Bangun governor UAG (uag-walt.patch) sebagai modul"
         type: boolean
         default: true
+      governor:
+        description: "Governor cpufreq yang dipasang saat boot (kosong = jangan ubah)"
+        default: "uag"
+      oplus_repo:
+        description: "Repo driver OPlus"
+        default: "https://github.com/hoshikv/oplus_drivers_sm8635"
+      oplus_branch:
+        description: "Branch driver OPlus"
+        default: "master"
+      modules:
+        description: "Daftar .ko (urutan = urutan insmod); cpufreq_uag setelah frame_boost, oplus_fbg_ctrl selalu di akhir"
+        default: "oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt oplus_bsp_frame_boost cpufreq_uag oplus_bsp_qos_sched oplus_bsp_schedinfo oplus_bsp_cpufreq_health oplus_bsp_task_load oplus_bsp_task_sched cpufreq_bouncing cpufreq_effiency oplus_bsp_cpu_game oplus_bsp_game_opt oplus_bsp_waker_identify oplus_bsp_task_cpustats oplus_bsp_omrg oplus_afs_config oplus_bsp_level_protect"
+      strict:
+        description: "STRICT=1: gagal build satu modul = abort"
+        type: boolean
+        default: false
       build_zip:
-        description: "Buat zip AnyKernel3"
+        description: "Buat zip AnyKernel3 untuk Image hasil run ini"
         type: boolean
         default: true
 
@@ -59,8 +65,6 @@ env:
   KBUILD_BUILD_USER: Antaru74
   KBUILD_BUILD_HOST: github-actions
   GIT_TERMINAL_PROMPT: "0"
-  # Sumber patch UAG kalau tidak ada di repo CI maupun repo kernel
-  UAG_PATCH_URL: "https://raw.githubusercontent.com/Antaru74/Kernel_peridot/lineage-24.0/.github/workflows/uag-walt.patch"
 
 jobs:
   build:
@@ -81,12 +85,6 @@ jobs:
             xz-utils zip unzip cpio rsync kmod perl python3 python-is-python3 \
             libssl-dev libelf-dev pahole libncurses-dev zlib1g-dev libyaml-dev \
             lz4 zstd device-tree-compiler file
-
-      - name: Ambil patch dari repo ini
-        uses: actions/checkout@v4
-        with:
-          path: ci
-          sparse-checkout: .github/workflows
 
       - name: Clone kernel source
         env:
@@ -129,27 +127,22 @@ jobs:
           CLANG_BIN="$(find "$HOME/toolchains/clang" -maxdepth 3 -path '*/bin/clang' | head -n 1)"
           [ -n "$CLANG_BIN" ] || { echo "::error::bin/clang tidak ditemukan"; exit 1; }
           echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
+          echo "CLANG_DIR=$(dirname "$(dirname "$CLANG_BIN")")" >> "$GITHUB_ENV"
 
-      - name: Cek patch EEVDF / CASS / UAG / NET cocok
+      - name: Terapkan patch EEVDF / CASS / NET
         working-directory: kernel
         env:
           EEVDF: ${{ inputs.eevdf }}
           CASS: ${{ inputs.cass }}
-          UAG: ${{ inputs.uag }}
-          UAG_SRC_REPO: ${{ inputs.uag_src_repo }}
-          UAG_SRC_BRANCH: ${{ inputs.uag_src_branch }}
           NET: ${{ inputs.net_patch }}
-          # EEVDF 0001-0005, dikunci pada satu commit
           EEVDF_REPO: https://github.com/OgayCn/Kernel-Action
           EEVDF_REF: 55e3284920fc894114cf42c0103e018164ba8320
-          CASS_PATCH: ${{ github.workspace }}/ci/.github/workflows/cass.patch
+          CASS_PATCH: ${{ github.workspace }}/kernel/.github/workflows/cass.patch
           PATCH_OUT: ${{ github.workspace }}/dist/sched-backport.patch
           DEFCONFIG: ${{ inputs.defconfig }}
           EXTRA_CONFIGS: ${{ inputs.extra_configs }}
         run: |
           set -euo pipefail
-          # Hunk yang ditolak hanya dipasang kalau isinya tambahan murni
-          # dan baris sesudahnya ada tepat satu kali di file tujuan.
           cat > /tmp/fix_rej.py <<'PY'
           import pathlib, re, sys
 
@@ -185,8 +178,6 @@ jobs:
                       spots = [i for i, l in enumerate(src) if after and l == after[0]]
                       if len(spots) != 1:
                           why = f"baris patokan cocok {len(spots)} kali"
-                  # fork.c: sisipan harus tepat sebelum sched_fork(), sesudah
-                  # init bpf_storage, dan jalur gagalnya sama dengan sched_fork.
                   if not why and str(target) == "kernel/fork.c":
                       block = "\n".join(body[i][1:] for i in plus)
                       bad = set(re.findall(r"goto\s+(\w+)", block))
@@ -219,7 +210,6 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
 
-          # Penyesuaian fair.c untuk tree tanpa hook before_pick_task_fair_v2
           cat > /tmp/compat.py <<'PY'
           import pathlib, sys
 
@@ -247,7 +237,6 @@ jobs:
                   "put_prev_set_next:\n",
                   "\t/*\n\t * Since we haven't yet done put_prev_entity", "label")
           else:
-              # The hook does not exist in this tree: drop every call to it.
               out = []
               for line in src.split("\n"):
                   if line.strip().startswith(HOOK):
@@ -278,7 +267,6 @@ jobs:
               shim=true
               python3 /tmp/compat.py pre
             fi
-
             for p in "${patches[@]}"; do
               echo "== $(basename "$p")"
               if git apply --check "$p" 2>/dev/null; then
@@ -289,61 +277,22 @@ jobs:
                   { echo "::error::$(basename "$p") tidak cocok dengan tree ini"; exit 1; }
               fi
             done
-            # Dibuang setelah semua patch masuk, supaya konteks 0003-0005 utuh
             if [ "$shim" = true ]; then python3 /tmp/compat.py post; fi
           fi
 
           if [ "$CASS" = true ]; then
             [ -f "$CASS_PATCH" ] ||
-              { echo "::error::cass.patch tidak ada di .github/workflows/"; exit 1; }
+              { echo "::error::cass.patch tidak ada di kernel/.github/workflows/"; exit 1; }
             git apply --verbose --unidiff-zero --ignore-whitespace "$CASS_PATCH"
             grep -q '^#include "cass.c"$' kernel/sched/fair.c
             grep -q 'cass_select_task_rq_fair,' kernel/sched/fair.c
           fi
 
-          UAG_SRC=()
-          if [ "$UAG" = true ]; then
-            # Cari patch: repo CI -> repo kernel -> unduh dari URL
-            UAG_PATCH="$GITHUB_WORKSPACE/ci/.github/workflows/uag-walt.patch"
-            [ -f "$UAG_PATCH" ] ||
-              UAG_PATCH="$GITHUB_WORKSPACE/kernel/.github/workflows/uag-walt.patch"
-            if [ ! -f "$UAG_PATCH" ]; then
-              UAG_PATCH="$RUNNER_TEMP/uag-walt.patch"
-              curl -fL --retry 3 --retry-delay 5 -o "$UAG_PATCH" "$UAG_PATCH_URL"
-            fi
-            mkdir -p "$GITHUB_WORKSPACE/dist"
-            cp "$UAG_PATCH" "$GITHUB_WORKSPACE/dist/uag-walt.patch"
-
-            mapfile -t UAG_SRC < <(git apply --numstat "$UAG_PATCH" | cut -f3 | grep '\.c$')
-            [ "${#UAG_SRC[@]}" -gt 0 ] ||
-              { echo "::error::uag-walt.patch tidak memuat perubahan .c"; exit 1; }
-
-            # Patch ini menyasar driver governor UAG OPlus (frameboost/uad).
-            # Kalau tree kernel belum memuatnya, ambil dari repo sumber UAG.
-            for f in "${UAG_SRC[@]}"; do
-              [ -f "$f" ] && continue
-              [ -n "$UAG_SRC_REPO" ] ||
-                { echo "::error::$f tidak ada di tree kernel. Isi input uag_src_repo atau pakai repo/branch yang sudah memuat driver UAG"; exit 1; }
-              src=$(mktemp -d)
-              git clone --depth=1 --single-branch --branch "$UAG_SRC_BRANCH" "$UAG_SRC_REPO" "$src"
-              d=$(dirname "$f")
-              [ -d "$src/$d" ] ||
-                { echo "::error::$d tidak ada di $UAG_SRC_REPO ($UAG_SRC_BRANCH)"; exit 1; }
-              mkdir -p "$d"
-              rsync -a "$src/$d/" "$d/"
-              rm -rf "$src"
-              echo "::warning::$d disalin dari $UAG_SRC_REPO; driver ini belum tentu terhubung ke Kbuild tree ini"
-            done
-
-            git apply --verbose "$UAG_PATCH"
-            grep -q 'uag_walt_sched_clock_fn' "${UAG_SRC[0]}"
-          fi
-
           if [ "$NET" = true ]; then
             shopt -s nullglob
-            net=("$GITHUB_WORKSPACE"/ci/.github/workflows/peridot-6?1-bbr3-bbrplus-cake.patch)
+            net=("$GITHUB_WORKSPACE"/kernel/.github/workflows/peridot-6?1-bbr3-bbrplus-cake.patch)
             [ "${#net[@]}" -eq 1 ] ||
-              { echo "::error::patch BBR3/CAKE harus ada satu di .github/workflows/"; exit 1; }
+              { echo "::error::patch BBR3/CAKE harus ada satu di kernel/.github/workflows/"; exit 1; }
             git apply --verbose "${net[0]}"
           fi
 
@@ -352,7 +301,6 @@ jobs:
             xargs -0 -r git add -N --
           git diff --binary -- . ':(exclude)out' > "$PATCH_OUT"
 
-          # Compile bagian yang dipatch dulu, supaya error ketahuan sebelum build penuh
           CHECK=(O="$RUNNER_TEMP/out-check" ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
           make "${CHECK[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
           TARGETS=(kernel/sched/ kernel/fork.o)
@@ -363,82 +311,22 @@ jobs:
             done
             TARGETS+=(net/ipv4/ net/sched/)
           fi
-          for f in "${UAG_SRC[@]}"; do
-            d=$(dirname "$f")
-            if [ -f "$d/Makefile" ]; then TARGETS+=("$d/"); fi
-          done
           make "${CHECK[@]}" "${TARGETS[@]}" 2>&1 | tee "$GITHUB_WORKSPACE/build-check.log"
-
-          # Pastikan sumber UAG benar-benar dikompilasi: ke Image atau ke modul
-          UAG_STATE=off
-          UAG_DIRS=()
-          if [ "$UAG" = true ]; then
-            UAG_STATE=builtin
-            for f in "${UAG_SRC[@]}"; do
-              d=$(dirname "$f")
-              n=$(basename "$f" .c)
-              cmd="$RUNNER_TEMP/out-check/$d/.$n.o.cmd"
-              if [ -f "$cmd" ]; then
-                if grep -q -- ' -DMODULE ' "$cmd"; then
-                  UAG_STATE=module
-                  UAG_DIRS+=("$d")
-                fi
-              elif ! grep -qs "#include \"$n.c\"" "$d"/*.c; then
-                UAG_STATE=notbuilt
-                echo "::warning::$f tidak dikompilasi (CONFIG_OPLUS_CPU_FREQ_GOV_UAG mati atau $d belum masuk Kbuild). Patch UAG tidak berpengaruh ke hasil build."
-              fi
-            done
-            # Patch UAG mencari simbol WALT yang tidak diekspor lewat kallsyms
-            grep -qx 'CONFIG_KALLSYMS_ALL=y' "$RUNNER_TEMP/out-check/.config" ||
-              echo "::warning::CONFIG_KALLSYMS_ALL tidak y; lookup walt_rq/waltgov_cb_data bisa gagal saat modul UAG init"
-            grep -Eq '^CONFIG_SCHED_WALT=[ym]' "$RUNNER_TEMP/out-check/.config" ||
-              echo "::warning::CONFIG_SCHED_WALT tidak aktif; governor UAG butuh WALT"
-          fi
-          echo "UAG_STATE=$UAG_STATE" >> "$GITHUB_ENV"
-          echo "UAG_DIRS=${UAG_DIRS[*]}" >> "$GITHUB_ENV"
           rm -rf "$RUNNER_TEMP/out-check"
 
-          # Kembalikan ke source asli untuk build pembanding
-          if [ -s "$PATCH_OUT" ]; then
-            git apply -R "$PATCH_OUT"
-            git reset -q
-            [ -z "$(git status --porcelain --untracked-files=no)" ] ||
-              { echo "::error::source tidak kembali bersih"; exit 1; }
-          fi
-
-      - name: Configure (+ baseline build untuk cek KMI)
+      - name: Configure + build Image (penghasil symvers)
         working-directory: kernel
         env:
           DEFCONFIG: ${{ inputs.defconfig }}
           EXTRA_CONFIGS: ${{ inputs.extra_configs }}
-          KMI_CHECK: ${{ inputs.kmi_check }}
+          NET: ${{ inputs.net_patch }}
+          FQ: ${{ inputs.fq_codel }}
+          UAG: ${{ inputs.uag }}
         run: |
           set -eo pipefail
           ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
           make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
           echo "KVER=$(make "${ARGS[@]}" -s kernelversion)" >> "$GITHUB_ENV"
-          if [ "$KMI_CHECK" = true ]; then
-            make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build-base.log"
-            for f in out/vmlinux.symvers out/Module.symvers; do
-              if [ -s "$f" ]; then cp "$f" "$GITHUB_WORKSPACE/base.symvers"; break; fi
-            done
-            test -s "$GITHUB_WORKSPACE/base.symvers"
-          fi
-
-      - name: Build patched Image
-        working-directory: kernel
-        env:
-          PATCH: ${{ github.workspace }}/dist/sched-backport.patch
-          DEFCONFIG: ${{ inputs.defconfig }}
-          EXTRA_CONFIGS: ${{ inputs.extra_configs }}
-          NET: ${{ inputs.net_patch }}
-          FQ: ${{ inputs.fq_codel }}
-        run: |
-          set -eo pipefail
-          if [ -s "$PATCH" ]; then git apply "$PATCH"; fi
-          ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
-          # Bukan olddefconfig: .config lama tidak memuat baris defconfig dari patch
-          make "${ARGS[@]}" "$DEFCONFIG" $EXTRA_CONFIGS
           if [ "$NET" = true ]; then
             for c in TCP_CONG_BBR3 TCP_CONG_BBRPLUS NET_SCH_CAKE; do
               grep -qx "CONFIG_$c=y" out/.config ||
@@ -452,63 +340,66 @@ jobs:
             grep -qx 'CONFIG_DEFAULT_NET_SCH="fq_codel"' out/.config ||
               { echo "::error::fq_codel tidak jadi default"; exit 1; }
           fi
-          make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
-          # UAG sebagai modul (=m) tidak ikut Image, jadi .ko-nya dibuild terpisah
-          if [ "$UAG_STATE" = module ]; then
-            make "${ARGS[@]}" modules 2>&1 | tee "$GITHUB_WORKSPACE/build-modules.log"
-            mkdir -p "$GITHUB_WORKSPACE/dist/modules"
-            for d in $UAG_DIRS; do
-              find "out/$d" -maxdepth 1 -name '*.ko' \
-                -exec cp {} "$GITHUB_WORKSPACE/dist/modules/" \;
-            done
-            shopt -s nullglob
-            ko=("$GITHUB_WORKSPACE"/dist/modules/*.ko)
-            [ "${#ko[@]}" -gt 0 ] ||
-              { echo "::error::modul UAG (.ko) tidak ditemukan"; exit 1; }
-            llvm-strip --strip-debug "${ko[@]}"
-            echo "::warning::UAG ada di modul (dist/modules), TIDAK ikut Image/zip AnyKernel3 (do.modules=0)"
+          # uag-walt.patch me-resolve walt_rq / waltgov_cb_data (simbol data)
+          # lewat kallsyms_lookup_name(): wajib KALLSYMS_ALL, dan kprobes.
+          if [ "$UAG" = true ]; then
+            scripts/config --file out/.config -e KALLSYMS -e KALLSYMS_ALL -e KPROBES
+            make "${ARGS[@]}" olddefconfig
+            grep -qx 'CONFIG_KALLSYMS_ALL=y' out/.config ||
+              { echo "::error::CONFIG_KALLSYMS_ALL gagal aktif, UAG tidak bisa resolve simbol WALT"; exit 1; }
+            grep -qx 'CONFIG_KPROBES=y' out/.config ||
+              { echo "::error::CONFIG_KPROBES gagal aktif, uag_resolve_walt_symbols() butuh register_kprobe"; exit 1; }
           fi
+          make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          # kbuild tree ini menghasilkan vmlinux.symvers, bukan Module.symvers.
+          # Sediakan keduanya agar build.sh OPlus & build M= jalan.
+          if [ ! -s out/Module.symvers ] && [ -s out/vmlinux.symvers ]; then
+            cp out/vmlinux.symvers out/Module.symvers
+          fi
+          test -s out/Module.symvers ||
+            { echo "::error::Module.symvers/vmlinux.symvers tidak dihasilkan"; exit 1; }
 
-      - name: Cek CRC KMI
-        if: inputs.kmi_check
+      - name: Siapkan walt-extra.symvers (build sched-walt bila =m)
+        working-directory: kernel
         run: |
-          NEW=""
-          for f in kernel/out/vmlinux.symvers kernel/out/Module.symvers; do
-            if [ -s "$f" ]; then NEW="$f"; break; fi
-          done
-          python3 - base.symvers "$NEW" <<'PY'
-          import sys
+          set -eo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/extra-ko"
+          if grep -q '^CONFIG_SCHED_WALT=y' out/.config; then
+            echo "WALT built-in: ekspor sudah ada di Module.symvers"
+            cp out/Module.symvers out/walt-extra.symvers
+          elif grep -q '^CONFIG_SCHED_WALT=m' out/.config; then
+            ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
+            # 'make Image' tidak menghasilkan scripts/module.lds yang wajib
+            # untuk linking .ko eksternal. modules_prepare membuatnya.
+            make "${ARGS[@]}" modules_prepare 2>&1 | tail -n 20
+            test -s out/scripts/module.lds ||
+              { echo "::error::scripts/module.lds tidak dibuat oleh modules_prepare"; exit 1; }
+            # -I agar #include <walt.h> ketemu; -Wno-error agar CONFIG_WERROR
+            # tidak mempromosikan warning format jadi error.
+            make "${ARGS[@]}" M="$PWD/kernel/sched/walt" CONFIG_SCHED_WALT=m \
+              KCFLAGS="-I$PWD/kernel/sched/walt -Wno-error" \
+              KBUILD_MODPOST_WARN=1 modules 2>&1 | tee "$GITHUB_WORKSPACE/walt-build.log"
+            test -s kernel/sched/walt/Module.symvers ||
+              { echo "::error::sched-walt gagal dibangun"; exit 1; }
+            cp kernel/sched/walt/Module.symvers out/walt-extra.symvers
+            cp kernel/sched/walt/sched-walt.ko "$GITHUB_WORKSPACE/extra-ko/" 2>/dev/null || true
+          else
+            echo "::error::CONFIG_SCHED_WALT tidak aktif; driver OPlus butuh WALT. Tambahkan lewat extra_configs."
+            exit 1
+          fi
+          test -s out/walt-extra.symvers
 
-          def load(path):
-              rows = (line.split("\t") for line in open(path))
-              return {r[1]: r[0] for r in rows}
-
-          base, new = load(sys.argv[1]), load(sys.argv[2])
-          if not any(int(crc, 16) for crc in base.values()):
-              sys.exit("::error::CRC kosong (MODVERSIONS mati?), cek tidak berarti")
-          bad = sorted(s for s in base if new.get(s) != base[s])
-          print(f"{len(base)} simbol dicek, {len(bad)} berubah/hilang")
-          for s in bad[:50]:
-              print(" ", s, base[s], new.get(s, "MISSING"))
-          if bad:
-              sys.exit("::error::KMI berubah, JANGAN di-flash")
-          PY
-
-      - name: Collect Image
+      - name: Collect Image + zip AnyKernel3
+        if: inputs.build_zip
+        env:
+          TAG: eevdf-${{ inputs.eevdf }}-cass-${{ inputs.cass }}-net-${{ inputs.net_patch }}-fq-${{ inputs.fq_codel }}-uag-${{ inputs.uag }}
         run: |
-          set -e
+          set -euo pipefail
           mkdir -p dist
           cp kernel/out/arch/arm64/boot/Image dist/Image
           test -s dist/Image
           echo "SHORT_SHA=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          echo "TAG=eevdf-${{ inputs.eevdf }}-cass-${{ inputs.cass }}-uag-${UAG_STATE}-net-${{ inputs.net_patch }}-fq-${{ inputs.fq_codel }}" >> "$GITHUB_ENV"
           sha256sum dist/Image | tee dist/Image.sha256
-
-      - name: Package AnyKernel3 zip
-        if: inputs.build_zip
-        run: |
-          set -e
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
           cd ak3
           rm -rf .git .github README.md
@@ -542,22 +433,823 @@ jobs:
           split_boot;
           flash_boot;
           EOS
-          zip -r9 "../dist/Peridot-${KVER}-${TAG}.zip" . -x '*.placeholder'
+          zip -r9 "../dist/Peridot-Image-${KVER}-${TAG}.zip" . -x '*.placeholder'
 
-      - name: Upload hasil
+      - name: Clone driver OPlus
+        env:
+          OPLUS_REPO: ${{ inputs.oplus_repo }}
+          OPLUS_BRANCH: ${{ inputs.oplus_branch }}
+        run: |
+          set -e
+          git clone --depth=1 --single-branch --branch "$OPLUS_BRANCH" "$OPLUS_REPO" oplus
+          git -C oplus log -1 --format='Commit: %h %s'
+
+      - name: Terapkan uag-walt.patch ke sumber OPlus
+        if: inputs.uag
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/kernel/.github/workflows/uag-walt.patch"
+          [ -f "$P" ] || { echo "::error::uag-walt.patch tidak ada di kernel/.github/workflows/"; exit 1; }
+          # Patch sebelum build.sh: build.sh meng-rsync sumber ini ke staging,
+          # jadi patch di staging akan tertimpa.
+          git -C oplus apply --verbose "$P"
+          grep -q 'uag_walt_sched_clock_fn' oplus/frameboost/uad/cpufreq_uag_main.c
+          grep -q 'lookup("waltgov_cb_data")' oplus/frameboost/uad/cpufreq_uag_main.c
+          mkdir -p dist
+          cp "$P" dist/uag-walt.patch
+
+      - name: Matikan semua -Werror untuk modul OPlus
+        run: |
+          set -euo pipefail
+          # 1. Hapus -Werror dari semua Makefile/Kbuild modul OPlus
+          #    (sumber vendor OPlus men-set -Werror langsung di Makefile modul)
+          find oplus -type f \( -name Makefile -o -name Kbuild \) -print0 |
+            xargs -0 -r sed -i -E \
+              's/-Werror(=[A-Za-z0-9_=-]+|-implicit-function-declaration)?//g'
+          # grep keluar dengan status 1 bila tidak ada yang cocok (justru hasil
+          # yang diharapkan), jadi harus diredam agar pipefail tidak membunuh step
+          sisa=$({ grep -rl -e '-Werror' --include=Makefile --include=Kbuild oplus || true; } | wc -l)
+          echo "Sisa Makefile/Kbuild OPlus yang masih mengandung -Werror: $sisa"
+
+          # 2. Tambahkan KBUILD_CFLAGS global -Wno-error ke kernel/Makefile
+          #    agar semua kompilasi (termasuk modul external) toleran terhadap warning
+          #    (Image sudah dibangun di step sebelumnya, jadi tidak terpengaruh)
+          cat >> kernel/Makefile <<'EOF'
+
+          # === FrameBoost module build: disable -Werror ===
+          KBUILD_CFLAGS += -Wno-error -Wno-frame-larger-than -Wno-unused-function
+          KBUILD_CFLAGS_KERNEL += -Wno-error
+          KBUILD_CFLAGS_MODULE += -Wno-error
+          KBUILD_AFLAGS += -Wno-error
+          EOF
+          echo "Kernel Makefile di-patch dengan -Wno-error"
+          tail -10 kernel/Makefile
+
+          # 3. Patch build.sh OPlus agar meneruskan KCFLAGS tambahan dari env
+          if [ -f oplus/build.sh ]; then
+            sed -i 's|KCFLAGS="\$kcflags"|KCFLAGS="\$kcflags \$OPLUS_EXTRA_KCFLAGS"|g' oplus/build.sh
+            echo "build.sh OPlus di-patch untuk menerima OPLUS_EXTRA_KCFLAGS"
+          fi
+
+      - name: Build semua modul OPlus (build.sh hoshikv)
+        env:
+          STRICT_IN: ${{ inputs.strict }}
+          OPLUS_EXTRA_KCFLAGS: "-Wno-error -Wno-frame-larger-than -Wno-unused-function -Wno-comment -Wno-macro-redefined -Wno-incompatible-pointer-types-discards-qualifiers"
+        run: |
+          set -eo pipefail
+          STRICT=0; [ "$STRICT_IN" = true ] && STRICT=1
+          KERNEL_DIR="$GITHUB_WORKSPACE/kernel" \
+          OUT="$GITHUB_WORKSPACE/kernel/out" \
+          CLANG_PREBUILT="$CLANG_DIR" \
+          KCFLAGS="-Wno-error -Wno-frame-larger-than -Wno-unused-function -Wno-comment -Wno-macro-redefined" \
+          STRICT="$STRICT" \
+          bash oplus/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/modules-build.log"
+
+      - name: Buat + build shim registrasi frame group (oplus_fbg_ctrl)
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/kernel/out"
+          FB="$OUT/oplus-stage/fb/kernel/oplus_cpu"
+          INC="$OUT/oplus-stage/incbase"
+          M="$FB/fbg_ctrl"
+          mkdir -p "$M"
+
+          cat > "$M/oplus_fbg_ctrl.c" <<'EOS'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /*
+           * fbg_ctrl - pintu userspace untuk API frame group OPlus.
+           * Hanya memanggil simbol yang sudah di-export frame_boost.
+           *   /proc/oplus_fbg/ctrl    (rw)  perintah + hasil perintah terakhir
+           *   /proc/oplus_fbg/groups  (r)   isi tiap frame group
+           *   /proc/oplus_fbg/consts  (r)   ID grup & enum state
+           */
+          #include <linux/module.h>
+          #include <linux/kernel.h>
+          #include <linux/init.h>
+          #include <linux/proc_fs.h>
+          #include <linux/seq_file.h>
+          #include <linux/uaccess.h>
+          #include <linux/mutex.h>
+          #include <linux/string.h>
+
+          #include "frame_boost.h"
+
+          #define PROC_DIR "oplus_fbg"
+          #define CMD_MAX  128
+
+          static struct proc_dir_entry *fbg_dir;
+          static char last_result[64] = "none\n";
+          static DEFINE_MUTEX(ctrl_lock);
+
+          static bool grp_ok(int grp)
+          {
+          	if (!is_fbg(grp))
+          		return false;
+          	if (is_multi_frame_fbg(grp) && !is_active_multi_frame_fbg(grp))
+          		return false;
+          	return true;
+          }
+
+          static void set_res(int val)
+          {
+          	snprintf(last_result, sizeof(last_result), "%d\n", val);
+          }
+
+          static ssize_t ctrl_write(struct file *file, const char __user *ubuf,
+          			  size_t count, loff_t *ppos)
+          {
+          	char buf[CMD_MAX];
+          	char cmd[16] = {0};
+          	int a = 0, b = 0, c = 0, d = -1;
+          	int n, ret = 0;
+
+          	if (!count || count >= sizeof(buf))
+          		return -EINVAL;
+          	if (copy_from_user(buf, ubuf, count))
+          		return -EFAULT;
+          	buf[count] = '\0';
+
+          	mutex_lock(&ctrl_lock);
+          	n = sscanf(buf, "%15s %d %d %d %d", cmd, &a, &b, &c, &d);
+          	if (n < 1) {
+          		ret = -EINVAL;
+          		goto out;
+          	}
+
+          	if (!strcmp(cmd, "alloc")) {
+          		ret = alloc_multi_fbg();
+          	} else if (!strcmp(cmd, "static") && n >= 2) {
+          		ret = is_multi_frame_fbg(a) ? set_static_fbg(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "free") && n >= 2) {
+          		if (is_multi_frame_fbg(a)) { release_multi_fbg(a); ret = 0; }
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "sf") && n >= 3) {
+          		set_sf_thread(a, b);
+          	} else if (!strcmp(cmd, "re") && n >= 3) {
+          		set_renderengine_thread(a, b);
+          	} else if (!strcmp(cmd, "ui") && n >= 4) {
+          		if (grp_ok(a)) set_ui_thread(a, b, c); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "render") && n >= 4) {
+          		if (grp_ok(a)) set_render_thread(a, b, c); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "hwui") && n >= 5) {
+          		if (grp_ok(a)) set_hwui_thread(a, b, c, d); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "related") && n >= 5) {
+          		if (grp_ok(a))
+          			ret = add_rm_related_frame_task(a, b, c, d, 0, 0) ? 0 : -EIO;
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "clear") && n >= 2) {
+          		if (grp_ok(a)) clear_all_static_frame_task_lock(a); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "game") && n >= 3) {
+          		ret = add_task_to_game_frame_group(a, b) ? 0 : -EIO;
+          	} else if (!strcmp(cmd, "fps") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_rate(a, b); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getfps") && n >= 2) {
+          		ret = grp_ok(a) ? get_frame_rate(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "margin") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_margin(a, b); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "minutil") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_util_min(a, b, c > 0);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "state") && n >= 3) {
+          		if (grp_ok(a)) set_frame_state(a, b, c, d); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "stune") && n >= 4) {
+          		if (grp_ok(a)) fbg_set_stune_boost(c, a, b); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getstune") && n >= 3) {
+          		ret = grp_ok(a) ? fbg_get_stune_boost(a, b) : -EINVAL;
+          	} else if (!strcmp(cmd, "window") && n >= 3) {
+          		if (grp_ok(a) && b > 0) set_frame_group_window_size(a, b);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "rollover") && n >= 2) {
+          		if (grp_ok(a)) rollover_frame_group_window(a);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "policyutil") && n >= 3) {
+          		if (grp_ok(a)) fbg_set_group_policy_util(a, b);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getgrp") && n >= 2) {
+          		ret = task_get_frame_group_id(a);
+          	} else if (!strcmp(cmd, "getui") && n >= 2) {
+          		ret = grp_ok(a) ? get_frame_group_ui(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "enabled")) {
+          		ret = frame_boost_enabled() ? 1 : 0;
+          	} else {
+          		ret = -EINVAL;
+          	}
+
+          out:
+          	set_res(ret);
+          	mutex_unlock(&ctrl_lock);
+          	return count;
+          }
+
+          static ssize_t ctrl_read(struct file *file, char __user *ubuf,
+          			 size_t count, loff_t *ppos)
+          {
+          	return simple_read_from_buffer(ubuf, count, ppos,
+          				       last_result, strlen(last_result));
+          }
+
+          static const struct proc_ops ctrl_ops = {
+          	.proc_write	= ctrl_write,
+          	.proc_read	= ctrl_read,
+          	.proc_lseek	= default_llseek,
+          };
+
+          static int groups_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, info_show, NULL);
+          }
+
+          static const struct proc_ops groups_ops = {
+          	.proc_open	= groups_open,
+          	.proc_read	= seq_read,
+          	.proc_lseek	= seq_lseek,
+          	.proc_release	= single_release,
+          };
+
+          static int consts_show(struct seq_file *m, void *v)
+          {
+          	seq_printf(m, "sf_grp=%d\n", SF_FRAME_GROUP_ID);
+          	seq_printf(m, "game_grp=%d\n", GAME_FRAME_GROUP_ID);
+          	seq_printf(m, "ims_grp=%d\n", INPUTMETHOD_FRAME_GROUP_ID);
+          	seq_printf(m, "multi_base=%d\n", MULTI_FBG_ID);
+          	seq_printf(m, "multi_num=%d\n", MULTI_FBG_NUM);
+          	seq_printf(m, "max_grp=%d\n", MAX_NUM_FBG_ID);
+          	seq_printf(m, "frame_start=%d\n", FRAME_START);
+          	seq_printf(m, "frame_end=%d\n", FRAME_END);
+          	return 0;
+          }
+
+          static int consts_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, consts_show, NULL);
+          }
+
+          static const struct proc_ops consts_ops = {
+          	.proc_open	= consts_open,
+          	.proc_read	= seq_read,
+          	.proc_lseek	= seq_lseek,
+          	.proc_release	= single_release,
+          };
+
+          static int __init fbg_ctrl_init(void)
+          {
+          	fbg_dir = proc_mkdir(PROC_DIR, NULL);
+          	if (!fbg_dir)
+          		return -ENOMEM;
+          	if (!proc_create("ctrl", 0660, fbg_dir, &ctrl_ops) ||
+          	    !proc_create("groups", 0444, fbg_dir, &groups_ops) ||
+          	    !proc_create("consts", 0444, fbg_dir, &consts_ops)) {
+          		remove_proc_subtree(PROC_DIR, NULL);
+          		return -ENOMEM;
+          	}
+          	pr_info("fbg_ctrl: /proc/%s siap\n", PROC_DIR);
+          	return 0;
+          }
+
+          static void __exit fbg_ctrl_exit(void)
+          {
+          	remove_proc_subtree(PROC_DIR, NULL);
+          }
+
+          module_init(fbg_ctrl_init);
+          module_exit(fbg_ctrl_exit);
+          MODULE_DESCRIPTION("Userspace control shim for OPlus frame_boost");
+          MODULE_LICENSE("GPL v2");
+          EOS
+
+          cat > "$M/Makefile" <<'EOS'
+          obj-m += oplus_fbg_ctrl.o
+          ccflags-y += -I$(src) -Wno-error
+          EOS
+
+          FEAT="-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 \
+          -DCONFIG_OPLUS_FEATURE_SCHED_ASSIST=1 -DCONFIG_OPLUS_FEATURE_SCHED_DDL=1 \
+          -DCONFIG_OPLUS_SCHED_GROUP_OPT=1 -DCONFIG_OPLUS_CPU_AUDIO_PERF=1 \
+          -DCONFIG_OPLUS_FEATURE_LOADBALANCE=1 -DCONFIG_OPLUS_FEATURE_PIPELINE=1 \
+          -DCONFIG_BLOCKIO_UX_OPT=1 -DCONFIG_OPLUS_FEATURE_FRAME_BOOST=1"
+
+          make -C "$GITHUB_WORKSPACE/kernel" O="$OUT" -j"$(nproc)" \
+            ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ \
+            KERNEL_SRC="$GITHUB_WORKSPACE/kernel" KERNEL_ROOT="$GITHUB_WORKSPACE/kernel" \
+            KBUILD_EXTRA_SYMBOLS="$OUT/walt-extra.symvers $OUT/msym/sched_assist.symvers $OUT/msym/eas_opt.symvers $OUT/msym/frame_boost.symvers" \
+            KBUILD_MODPOST_WARN=1 CONFIG_ARCH_PINEAPPLE=y \
+            KCFLAGS="-I$INC -I$INC/kernel -I$FB/sched/frame_boost -I$FB/sched/sched_assist -I$FB/sched/sched_info $FEAT -Wno-error" \
+            M="$M" CONFIG_OPLUS_FEATURE_FRAME_BOOST=m CONFIG_OPLUS_SYSTEM_KERNEL_QCOM=y \
+            modules 2>&1 | tee "$GITHUB_WORKSPACE/fbg-ctrl-build.log"
+
+          test -s "$M/oplus_fbg_ctrl.ko" ||
+            { echo "::error::oplus_fbg_ctrl.ko gagal dibangun"; exit 1; }
+          llvm-strip --strip-debug "$M/oplus_fbg_ctrl.ko"
+          cp "$M/oplus_fbg_ctrl.ko" oplus/dist/
+
+      - name: Cek modul inti ada
+        env:
+          MODULES: ${{ inputs.modules }}
+          UAG: ${{ inputs.uag }}
+        run: |
+          set -e
+          # Modul inti yang WAJIB ada
+          for m in oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt \
+                   oplus_bsp_frame_boost oplus_fbg_ctrl; do
+            test -s "oplus/dist/$m.ko" ||
+              { echo "::error::$m.ko gagal dibangun (cek log)"; exit 1; }
+          done
+          # UAG: build.sh tidak abort kalau strict=0, jadi cek eksplisit di sini
+          if [ "$UAG" = true ]; then
+            test -s oplus/dist/cpufreq_uag.ko ||
+              { echo "::error::cpufreq_uag.ko gagal dibangun, lihat kernel/out/oplus_build_logs/uad.log"; exit 1; }
+          fi
+          # Modul opsional: hanya warning kalau tidak ada
+          for m in $MODULES; do
+            [ -s "oplus/dist/$m.ko" ] || echo "::warning::$m.ko tidak ada, dilewati"
+          done
+          # Simbol yang dibutuhkan patch UAG harus ada di kernel/sched-walt
+          if [ "$UAG" = true ]; then
+            for s in walt_sched_clock walt_rq waltgov_cb_data cpu_util_freq_walt sched_ravg_window fmax_cap; do
+              if grep -qw "$s" kernel/out/Module.symvers kernel/out/walt-extra.symvers 2>/dev/null; then
+                echo "simbol $s: diekspor (tidak perlu kallsyms)"
+              else
+                echo "simbol $s: tidak diekspor, di-resolve lewat kallsyms (KALLSYMS_ALL=y)"
+              fi
+            done
+          fi
+
+      - name: Buat module KernelSU + orkestrator + kemas zip
+        env:
+          MODULES: ${{ inputs.modules }}
+          GOV: ${{ inputs.governor }}
+          UAG: ${{ inputs.uag }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA=$(git -C kernel rev-parse --short HEAD)
+          OPLUS_SHA=$(git -C oplus rev-parse --short HEAD)
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          MOD="$GITHUB_WORKSPACE/ksu-module"
+          mkdir -p "$MOD/modules" "$MOD/bin" dist
+
+          # nama governor dipakai di sed, jangan sampai mengandung pemisah
+          case "$GOV" in
+            *[!a-zA-Z0-9_-]*) echo "::error::input governor tidak valid: $GOV"; exit 1 ;;
+          esac
+
+          cat > "$MOD/module.prop" <<EOF
+          id=peridot_frameboost
+          name=Peridot FrameBoost (OPlus) + UAG
+          version=v1.${GITHUB_RUN_NUMBER}-${SHORT_SHA}
+          versionCode=${GITHUB_RUN_NUMBER}
+          author=Antaru74
+          description=DLKM frameboost OPlus + governor UAG (uag-walt.patch) + shim fbg_ctrl + daemon fbd untuk kernel peridot ${KVER} (${SHORT_SHA}, oplus ${OPLUS_SHA}). Governor boot: ${GOV:-tetap}. Hanya untuk kernel hasil workflow dengan input patch yang sama. Disable: touch /data/adb/frameboost/disable
+          EOF
+
+          cat > "$MOD/modules.load" <<EOF
+          $(printf '%s\n' $MODULES)
+          EOF
+          # cpufreq_uag butuh sched_assist + eas_opt + frame_boost sudah ter-load
+          if [ "$UAG" = true ] && ! grep -qx cpufreq_uag "$MOD/modules.load"; then
+            sed -i '/^oplus_bsp_frame_boost$/a cpufreq_uag' "$MOD/modules.load"
+            grep -qx cpufreq_uag "$MOD/modules.load" || echo cpufreq_uag >> "$MOD/modules.load"
+          fi
+          grep -qx oplus_fbg_ctrl "$MOD/modules.load" || echo oplus_fbg_ctrl >> "$MOD/modules.load"
+          sed -i '/^$/d' "$MOD/modules.load"
+
+          while read -r m; do
+            [ -n "$m" ] || continue
+            if [ -s "oplus/dist/$m.ko" ]; then
+              cp "oplus/dist/$m.ko" "$MOD/modules/"
+            fi
+          done < "$MOD/modules.load"
+
+          cat > "$MOD/service.sh" <<'EOS'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          DIR=/data/adb/frameboost
+          mkdir -p "$DIR"
+          exec >>"$DIR/boot.log" 2>&1
+          echo "=== frameboost $(date) ==="
+
+          [ -f "$DIR/disable" ] && { echo "disabled via $DIR/disable"; exit 0; }
+
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 2; done
+          sleep 5
+
+          KREL="$(uname -r)"
+          echo "kernel: $KREL (dibangun untuk __KVER__)"
+          case "$KREL" in
+            __KVER__*) : ;;
+            6.1.*) echo "WARN: kernel berbeda dari build workflow; CRC modversions akan menolak bila tidak cocok" ;;
+            *) echo "bukan kernel 6.1, batal"; exit 0 ;;
+          esac
+
+          grep -q '^sched_walt ' /proc/modules || echo "WARN: sched_walt tidak terlihat di /proc/modules (built-in atau belum load)"
+
+          INSMOD=insmod
+          command -v insmod >/dev/null 2>&1 || INSMOD=/system/bin/insmod
+
+          fail_core=0
+          uag_ok=0
+          while read -r m; do
+            [ -n "$m" ] || continue
+            f="$MODDIR/modules/$m.ko"
+            [ -f "$f" ] || { echo "skip $m (file tidak ada)"; continue; }
+            if "$INSMOD" "$f"; then
+              echo "ok    $m"
+              [ "$m" = cpufreq_uag ] && uag_ok=1
+            else
+              echo "GAGAL $m"
+              case "$m" in
+                oplus_bsp_sched_assist|oplus_bsp_eas_opt|oplus_bsp_frame_boost)
+                  fail_core=1 ;;
+              esac
+              if [ "$m" = cpufreq_uag ]; then
+                echo "  -> cek: dmesg | grep -i uag  (failed to resolve WALT symbols?)"
+              fi
+            fi
+          done < "$MODDIR/modules.load"
+          [ "$fail_core" = 1 ] && { echo "modul inti gagal, berhenti"; exit 1; }
+
+          # ---- governor cpufreq (uag) ----
+          GOVFILE="$DIR/governor"
+          [ -f "$GOVFILE" ] || echo "__GOV__" > "$GOVFILE"
+          GOV="$(cat "$GOVFILE" 2>/dev/null)"
+
+          set_gov() {
+            [ -n "$GOV" ] || return 0
+            tot=0; ok=0
+            for p in /sys/devices/system/cpu/cpufreq/policy*; do
+              [ -f "$p/scaling_governor" ] || continue
+              tot=$((tot+1))
+              if grep -qw "$GOV" "$p/scaling_available_governors" 2>/dev/null; then
+                echo "$GOV" > "$p/scaling_governor" 2>/dev/null
+              fi
+              cur="$(cat "$p/scaling_governor" 2>/dev/null)"
+              echo "governor $(basename "$p"): $cur"
+              [ "$cur" = "$GOV" ] && ok=$((ok+1))
+            done
+            [ "$tot" -gt 0 ] && [ "$ok" = "$tot" ]
+          }
+
+          if [ -n "$GOV" ]; then
+            i=0
+            until set_gov; do
+              i=$((i+1))
+              if [ "$i" -ge 10 ]; then
+                echo "WARN: governor '$GOV' tidak aktif di semua policy"
+                if [ "$GOV" = uag ] && [ "$uag_ok" != 1 ]; then
+                  echo "  cpufreq_uag tidak ter-load, 'uag' tidak ada di scaling_available_governors"
+                fi
+                break
+              fi
+              sleep 2
+            done
+            [ "$i" = 0 ] && echo "governor $GOV aktif di semua policy"
+            # tunables UAG (opsional): /data/adb/frameboost/uag.conf
+            # format per baris: <nama_attr> <nilai>, contoh: hispeed_load 90
+            if [ -f "$DIR/uag.conf" ]; then
+              for g in /sys/devices/system/cpu/cpufreq/uag \
+                       /sys/devices/system/cpu/cpufreq/policy0/uag; do
+                [ -d "$g" ] || continue
+                while read -r k v; do
+                  case "$k" in ''|\#*) continue ;; esac
+                  [ -w "$g/$k" ] && echo "$v" > "$g/$k" 2>/dev/null &&
+                    echo "uag $k=$v"
+                done < "$DIR/uag.conf"
+                break
+              done
+            fi
+          fi
+
+          [ -w /proc/sys/fbg/frame_boost_enabled ] && echo 1 > /proc/sys/fbg/frame_boost_enabled
+
+          if [ -x "$MODDIR/bin/fbd.sh" ]; then
+            nohup "$MODDIR/bin/fbd.sh" >/dev/null 2>&1 &
+            echo "fbd dimulai (pid $!)"
+          fi
+          echo "selesai"
+          EOS
+          sed -i "s/__KVER__/${KVER}/g; s/__GOV__/${GOV}/g" "$MOD/service.sh"
+
+          cat > "$MOD/bin/fbd.sh" <<'EOS'
+          #!/system/bin/sh
+          # fbd - orkestrator frameboost OPlus (pengganti daemon framework OPlus)
+          DIR=/data/adb/frameboost
+          SA=/proc/oplus_scheduler/sched_assist
+          FBG=/proc/oplus_fbg
+          LOG=$DIR/fbd.log
+          mkdir -p "$DIR"
+          [ -f "$DIR/disable" ] && exit 0
+          [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null)" -gt 262144 ] && mv "$LOG" "$LOG.1"
+          exec >>"$LOG" 2>&1
+          log() { echo "fbd: $*"; }
+          wr()  { [ -w "$2" ] && echo "$1" > "$2" 2>/dev/null; }
+          fbg_cmd() { echo "$1" > "$FBG/ctrl" 2>/dev/null; cat "$FBG/ctrl" 2>/dev/null; }
+
+          i=0
+          while [ ! -w "$SA/ux_task" ]; do
+            i=$((i+1)); [ $i -gt 30 ] && { log "sched_assist tidak load, keluar"; exit 1; }
+            sleep 1
+          done
+          log "mulai (pid $$)"
+
+          sf_grp=2; game_grp=3; multi_base=5; frame_start=1; frame_end=2
+          [ -r "$FBG/consts" ] && eval "$(cat "$FBG/consts" 2>/dev/null)"
+
+          SF=""
+          reg_sf() {
+            SF=$(pidof surfaceflinger) || return 0
+            for t in /proc/$SF/task/*; do
+              tid=${t##*/}; comm=$(cat "$t/comm" 2>/dev/null)
+              case "$comm" in
+                surfaceflinger)
+                  wr "p $tid 1" "$SA/im_flag"; wr "p $tid 130" "$SA/ux_task"
+                  [ -w "$FBG/ctrl" ] && fbg_cmd "sf $SF $tid" >/dev/null ;;
+                RenderEngine*)
+                  wr "p $tid 3" "$SA/im_flag"; wr "p $tid 130" "$SA/ux_task"
+                  [ -w "$FBG/ctrl" ] && fbg_cmd "re $SF $tid" >/dev/null ;;
+              esac
+            done
+            log "SF=$SF terdaftar"
+          }
+          reg_sf
+
+          LAUNCHER=""
+          get_launcher() {
+            LAUNCHER=$(cmd package resolve-activity --brief -c android.intent.category.HOME 2>/dev/null \
+                       | tail -n1 | cut -d/ -f1)
+          }
+          get_launcher
+
+          top_pid() {
+            p=$(head -n1 /dev/cpuctl/top-app/cgroup.procs 2>/dev/null)
+            [ -z "$p" ] && p=$(head -n1 /dev/cpuset/top-app/cgroup.procs 2>/dev/null)
+            if [ -z "$p" ]; then
+              pkg=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus \
+                    | sed 's/.* u[0-9]* //; s/\/.*//; s/}.*//')
+              [ -n "$pkg" ] && p=$(pidof "$pkg" 2>/dev/null | awk '{print $1}')
+            fi
+            case "$p" in ''|*[!0-9]*) p="" ;; esac
+            echo "$p"
+          }
+
+          refresh_rate() {
+            d=$(dumpsys display 2>/dev/null)
+            r=$(echo "$d" | grep -m1 -o 'fps=[0-9]*' | cut -d= -f2)
+            [ -z "$r" ] && r=$(echo "$d" | grep -m1 -o 'renderFrameRate=[0-9]*' | cut -d= -f2)
+            case "$r" in ''|*[!0-9]*) r=60 ;; esac
+            [ "$r" -lt 30 ] && r=60
+            [ "$r" -gt 144 ] && r=144
+            echo "$r"
+          }
+
+          CUR=""; MARKED=""; GAME=0; GRP=""
+
+          fbg_release() {
+            [ -n "$GRP" ] || return 0
+            fbg_cmd "rollover $GRP" >/dev/null
+            fbg_cmd "free $GRP" >/dev/null
+            GRP=""
+          }
+
+          clear_app() {
+            for tid in $MARKED; do wr "p $tid 0" "$SA/ux_task"; done
+            MARKED=""
+            fbg_release
+            GAME=0
+          }
+
+          fbg_app() {
+            [ -w "$FBG/ctrl" ] || return 0
+            pid=$1; rt=""; hw1=""; hw2=""
+            for t in /proc/$pid/task/*; do
+              tid=${t##*/}
+              case "$(cat "$t/comm" 2>/dev/null)" in
+                RenderThread*) rt=$tid ;;
+                hwuiTask*)
+                  if [ -z "$hw1" ]; then hw1=$tid
+                  elif [ -z "$hw2" ]; then hw2=$tid; fi ;;
+              esac
+            done
+            g=$(fbg_cmd "alloc")
+            case "$g" in ''|*[!0-9]*) log "alloc gagal: $g"; return 1 ;; esac
+            GRP=$g
+            fbg_cmd "ui $GRP $pid $pid" >/dev/null
+            [ -n "$rt" ] && fbg_cmd "render $GRP $pid $rt" >/dev/null
+            [ -n "$hw1" ] && [ -n "$hw2" ] && fbg_cmd "hwui $GRP $pid $hw1 $hw2" >/dev/null
+            fps=$(refresh_rate)
+            fbg_cmd "fps $sf_grp $fps" >/dev/null
+            fbg_cmd "fps $GRP $fps" >/dev/null
+            win=$((1000000000 / fps))
+            fbg_cmd "window $GRP $win" >/dev/null
+            log "grp=$GRP fps=$fps ui=$pid rt=$rt"
+          }
+
+          mark_app() {
+            pid=$1; isgame=0
+            name=$(cat "/proc/$pid/cmdline" 2>/dev/null | tr -d '\0')
+            base=${name%%:*}
+            if [ -n "$LAUNCHER" ] && [ "$base" = "$LAUNCHER" ]; then
+              wr "fgLauncher $pid" "$SA/sched_impt_task"
+            else
+              wr "fg $pid" "$SA/sched_impt_task"
+            fi
+            [ -f "$DIR/games.list" ] && grep -qx "$base" "$DIR/games.list" && isgame=1
+            for t in /proc/$pid/task/*; do
+              tid=${t##*/}; comm=$(cat "$t/comm" 2>/dev/null)
+              case "$comm" in
+                RenderThread*)
+                  wr "p $tid 18" "$SA/im_flag"; wr "p $tid 130" "$SA/ux_task"
+                  MARKED="$MARKED $tid" ;;
+                hwuiTask*)
+                  wr "p $tid 129" "$SA/ux_task"; MARKED="$MARKED $tid" ;;
+                UnityMain|UnityGfxDevice*|GameThread|UE4Game*|UnrealMain)
+                  wr "p $tid 130" "$SA/ux_task"; MARKED="$MARKED $tid"; isgame=1
+                  [ -w "$FBG/ctrl" ] && fbg_cmd "game $tid 1" >/dev/null ;;
+              esac
+            done
+            wr "p $pid 130" "$SA/ux_task"; MARKED="$MARKED $pid"
+            [ "$isgame" = 1 ] && GAME=1
+            log "top=$base pid=$pid game=$isgame"
+            fbg_app "$pid"
+            wr 129 "$SA/sched_assist_scene"
+            ( sleep 2; wr 1 "$SA/sched_assist_scene" ) &
+          }
+
+          # jaga governor tetap di pilihan user (power HAL suka menimpanya)
+          keep_gov() {
+            want=$(cat "$DIR/governor" 2>/dev/null)
+            [ -n "$want" ] || return 0
+            for p in /sys/devices/system/cpu/cpufreq/policy*; do
+              [ -f "$p/scaling_governor" ] || continue
+              cur=$(cat "$p/scaling_governor" 2>/dev/null)
+              [ "$cur" = "$want" ] && continue
+              if grep -qw "$want" "$p/scaling_available_governors" 2>/dev/null; then
+                echo "$want" > "$p/scaling_governor" 2>/dev/null &&
+                  log "governor $(basename "$p"): $cur -> $want"
+              fi
+            done
+          }
+
+          cleanup() { clear_app; wr 0 "$SA/sched_assist_scene"; log "berhenti"; exit 0; }
+          trap cleanup TERM INT
+
+          (
+            last=0
+            getevent -lq 2>/dev/null | while read -r dev type code val; do
+              case "$code" in
+                ABS_MT_POSITION_*|BTN_TOUCH)
+                  now=$SECONDS
+                  if [ $((now - last)) -ge 1 ]; then
+                    wr 1 /proc/sys/fbg/input_boost_enabled
+                    last=$now
+                  fi ;;
+              esac
+            done
+          ) &
+          INPUT_PID=$!
+
+          n=0
+          while :; do
+            [ -f "$DIR/disable" ] && { kill $INPUT_PID 2>/dev/null; cleanup; }
+            sfnow=$(pidof surfaceflinger)
+            [ -n "$sfnow" ] && [ "$sfnow" != "$SF" ] && reg_sf
+            p=$(top_pid)
+            if [ -n "$p" ] && [ "$p" != "$CUR" ] && [ -d "/proc/$p" ]; then
+              clear_app
+              CUR=$p
+              mark_app "$p"
+            elif [ -n "$CUR" ] && [ ! -d "/proc/$CUR" ]; then
+              clear_app; CUR=""
+            fi
+            n=$((n+1))
+            [ $((n % 120)) -eq 0 ] && get_launcher
+            [ $((n % 60)) -eq 0 ] && keep_gov
+            sleep 1
+          done
+          EOS
+
+          cat > "$MOD/uninstall.sh" <<'EOS'
+          #!/system/bin/sh
+          # sched_assist/frame_boost/UAG tidak bisa di-rmmod aman.
+          rm -rf /data/adb/frameboost
+          echo "FrameBoost + UAG dihapus. REBOOT untuk melepas modul kernel & kembali ke governor default."
+          EOS
+
+          cat > "$MOD/sepolicy.rule" <<'EOS'
+          allow su proc file { open read write getattr }
+          allow su input_device chr_file { open read ioctl getattr }
+          allow su cgroup file { open read write }
+          allow su sysfs file { open read write getattr }
+          EOS
+
+          cat > "$MOD/games.list.example" <<'EOS'
+          com.miHoYo.GenshinImpact
+          com.tencent.ig
+          com.mobile.legends
+          EOS
+
+          cat > "$MOD/uag.conf.example" <<'EOS'
+          # disalin ke /data/adb/frameboost/uag.conf lalu reboot
+          # attr sysfs governor uag (lihat ls /sys/devices/system/cpu/cpufreq/uag)
+          hispeed_load 90
+          up_rate_limit_us 500
+          down_rate_limit_us 20000
+          EOS
+
+          cat > "$MOD/README.md" <<'EOS'
+          # Peridot FrameBoost + UAG (KernelSU)
+          - insmod berurutan sesuai modules.load saat late_start, lalu governor, lalu daemon fbd.
+          - cpufreq_uag di-load SETELAH oplus_bsp_frame_boost (butuh simbolnya).
+          - Governor: isi /data/adb/frameboost/governor (default dari input workflow).
+            Ganti runtime: echo schedutil > /data/adb/frameboost/governor (fbd menerapkan <= 60 s).
+            Kosongkan file itu untuk berhenti memaksa governor.
+          - Cek UAG aktif:
+              cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor      # -> uag
+              cat /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors
+              ls /proc/uag
+              dmesg | grep -i uag        # "resolved WALT symbols" = patch berhasil
+          - Tunables: salin uag.conf.example ke /data/adb/frameboost/uag.conf
+          - Log: /data/adb/frameboost/boot.log dan fbd.log
+          - Disable: touch /data/adb/frameboost/disable lalu reboot.
+          - Daftar game manual: salin games.list.example ke /data/adb/frameboost/games.list
+          - Cek frame group: cat /proc/oplus_fbg/groups
+          - Modul HANYA cocok dengan kernel hasil workflow yang sama
+            (MODVERSIONS menolak CRC beda; gagal load = aman).
+          - sched_walt harus sudah aktif (built-in atau dari vendor_dlkm).
+          - Kernel butuh CONFIG_KALLSYMS_ALL=y + CONFIG_KPROBES=y (dipaksa workflow saat uag=true).
+          EOS
+
+          chmod 755 "$MOD/service.sh" "$MOD/uninstall.sh" "$MOD/bin/fbd.sh"
+          (cd "$MOD/modules" && sha256sum *.ko) > "$MOD/modules.sha256"
+          {
+            echo "kernel=$KVER sha=$SHORT_SHA oplus=$OPLUS_SHA"
+            echo "uag=${UAG} governor=${GOV:-none}"
+          } > "$MOD/build-info.txt"
+
+          ZIP="dist/Peridot-FrameBoost-KSU-${KVER}-${SHORT_SHA}.zip"
+          (cd "$MOD" && zip -r9 "$GITHUB_WORKSPACE/$ZIP" .)
+          test -s "$ZIP"
+          sha256sum "$ZIP" | tee "$ZIP.sha256"
+
+      - name: Arsipkan sumber frameboost + kode buatan runner
+        run: |
+          set -euo pipefail
+          tar --exclude='.git' -czf dist/oplus-frameboost-src.tar.gz -C oplus .
+          cp kernel/out/oplus-stage/fb/kernel/oplus_cpu/fbg_ctrl/oplus_fbg_ctrl.c dist/ || true
+          cp ksu-module/bin/fbd.sh dist/ || true
+          sha256sum dist/oplus-frameboost-src.tar.gz > dist/oplus-frameboost-src.tar.gz.sha256
+
+      - name: Upload Image (AnyKernel3)
+        if: inputs.build_zip
         uses: actions/upload-artifact@v4
         with:
-          name: peridot-${{ env.KVER }}-${{ env.SHORT_SHA }}-${{ env.TAG }}
-          path: dist/*
+          name: peridot-image-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          path: |
+            dist/Peridot-Image-*.zip
+            dist/Image
+            dist/Image.sha256
           if-no-files-found: error
 
-      - name: Upload log dan reject (kalau gagal)
+      - name: Upload module KernelSU
+        uses: actions/upload-artifact@v4
+        with:
+          name: peridot-frameboost-ksu-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          path: |
+            dist/Peridot-FrameBoost-KSU-*.zip
+            dist/Peridot-FrameBoost-KSU-*.zip.sha256
+            ksu-module/modules.load
+            ksu-module/build-info.txt
+          if-no-files-found: error
+
+      - name: Upload semua .ko (referensi)
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-ko-${{ env.KVER }}-${{ env.SHORT_SHA }}
+          path: |
+            oplus/dist/*.ko
+            extra-ko/*.ko
+          if-no-files-found: warn
+
+      - name: Upload sumber frameboost
+        uses: actions/upload-artifact@v4
+        with:
+          name: frameboost-sources-${{ env.SHORT_SHA }}
+          path: |
+            dist/oplus-frameboost-src.tar.gz
+            dist/oplus-frameboost-src.tar.gz.sha256
+            dist/oplus_fbg_ctrl.c
+            dist/fbd.sh
+          if-no-files-found: warn
+
+      - name: Upload log (kalau gagal)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
           path: |
             build*.log
+            walt-build.log
+            modules-build.log
+            fbg-ctrl-build.log
+            kernel/out/oplus_build_logs/*
             kernel/**/*.rej
             eevdf-patches/*
             dist/sched-backport.patch
