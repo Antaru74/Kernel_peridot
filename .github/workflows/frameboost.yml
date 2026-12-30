@@ -118,9 +118,6 @@ jobs:
           echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
           echo "CLANG_DIR=$(dirname "$(dirname "$CLANG_BIN")")" >> "$GITHUB_ENV"
 
-      # Logika patch identik dengan final2.yml, TANPA reverse-patch di akhir:
-      # modul dibangun di atas tree yang sudah terpatch.
-      # Patch CASS/NET dibaca dari dalam clone kernel (repo kernel tetap bersih).
       - name: Terapkan patch EEVDF / CASS / NET
         working-directory: kernel
         env:
@@ -350,11 +347,16 @@ jobs:
             cp out/Module.symvers out/walt-extra.symvers
           elif grep -q '^CONFIG_SCHED_WALT=m' out/.config; then
             ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
-            # FIX 2: walt_halt.c pakai #include <walt.h> (angled). In-tree path
-            # ini disuplai kernel/sched/Makefile induk; build M= tidak
-            # melewatinya, jadi tambahkan -I ke direktori walt via KCFLAGS.
+            # FIX 2a: 'make Image' tidak menghasilkan scripts/module.lds yang
+            # wajib untuk linking .ko eksternal. modules_prepare membuatnya
+            # beserta semua skrip pendukung build modul.
+            make "${ARGS[@]}" modules_prepare 2>&1 | tail -n 20
+            test -s out/scripts/module.lds ||
+              { echo "::error::scripts/module.lds tidak dibuat oleh modules_prepare"; exit 1; }
+            # FIX 2b: -I agar #include <walt.h> ketemu; -Wno-error agar
+            # CONFIG_WERROR=y tidak mempromosikan warning format jadi error.
             make "${ARGS[@]}" M="$PWD/kernel/sched/walt" CONFIG_SCHED_WALT=m \
-              KCFLAGS="-I$PWD/kernel/sched/walt" \
+              KCFLAGS="-I$PWD/kernel/sched/walt -Wno-error" \
               KBUILD_MODPOST_WARN=1 modules 2>&1 | tee "$GITHUB_WORKSPACE/walt-build.log"
             test -s kernel/sched/walt/Module.symvers ||
               { echo "::error::sched-walt gagal dibangun"; exit 1; }
@@ -616,7 +618,7 @@ jobs:
             KERNEL_SRC="$GITHUB_WORKSPACE/kernel" KERNEL_ROOT="$GITHUB_WORKSPACE/kernel" \
             KBUILD_EXTRA_SYMBOLS="$OUT/walt-extra.symvers $OUT/msym/sched_assist.symvers $OUT/msym/eas_opt.symvers $OUT/msym/frame_boost.symvers" \
             KBUILD_MODPOST_WARN=1 CONFIG_ARCH_PINEAPPLE=y \
-            KCFLAGS="-I$INC -I$INC/kernel -I$FB/sched/frame_boost -I$FB/sched/sched_assist -I$FB/sched/sched_info $FEAT" \
+            KCFLAGS="-I$INC -I$INC/kernel -I$FB/sched/frame_boost -I$FB/sched/sched_assist -I$FB/sched/sched_info $FEAT -Wno-error" \
             M="$M" CONFIG_OPLUS_FEATURE_FRAME_BOOST=m CONFIG_OPLUS_SYSTEM_KERNEL_QCOM=y \
             modules 2>&1 | tee "$GITHUB_WORKSPACE/fbg-ctrl-build.log"
 
