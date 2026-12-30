@@ -1,0 +1,74 @@
+diff --git a/frameboost/uad/cpufreq_uag_main.c b/frameboost/uad/cpufreq_uag_main.c
+index ead33e5..591b870 100755
+--- a/frameboost/uad/cpufreq_uag_main.c
++++ b/frameboost/uad/cpufreq_uag_main.c
+@@ -240,6 +240,55 @@ static unsigned int *uag_sched_ravg_window_ptr;
+ static unsigned int (*uag_fmax_cap_ptr)[MAX_CLUSTERS];
+ static uag_cpu_util_freq_walt_t uag_cpu_util_freq_walt_fn;
+ 
++/* Not exported by sched-walt: resolved through kallsyms at module init. */
++typedef u64 (*uag_walt_sched_clock_t)(void);
++static uag_walt_sched_clock_t uag_walt_sched_clock_fn;
++static struct walt_rq __percpu *uag_walt_rq_ptr;
++static struct waltgov_callback * __percpu *uag_waltgov_cb_ptr;
++
++static noinline u64 __nocfi uag_walt_sched_clock(void)
++{
++	return uag_walt_sched_clock_fn();
++}
++
++static inline struct walt_sched_cluster *uag_cpu_cluster(int cpu)
++{
++	return per_cpu_ptr(uag_walt_rq_ptr, cpu)->cluster;
++}
++
++static void uag_add_callback(int cpu, struct waltgov_callback *cb,
++		void (*func)(struct waltgov_callback *cb, u64 time,
++		unsigned int flags))
++{
++	struct waltgov_callback **slot = per_cpu_ptr(uag_waltgov_cb_ptr, cpu);
++
++	if (WARN_ON(!cb || !func) || WARN_ON(*slot))
++		return;
++
++	cb->func = func;
++	rcu_assign_pointer(*slot, cb);
++}
++
++static void uag_remove_callback(int cpu)
++{
++	rcu_assign_pointer(*per_cpu_ptr(uag_waltgov_cb_ptr, cpu), NULL);
++}
++
++static void uag_run_callback(struct rq *rq, unsigned int flags)
++{
++	struct waltgov_callback *cb;
++
++	cb = rcu_dereference_sched(*per_cpu_ptr(uag_waltgov_cb_ptr, cpu_of(rq)));
++	if (cb)
++		cb->func(cb, uag_walt_sched_clock(), flags);
++}
++
++#define cpu_cluster			uag_cpu_cluster
++#define walt_sched_clock		uag_walt_sched_clock
++#define waltgov_add_callback		uag_add_callback
++#define waltgov_remove_callback		uag_remove_callback
++#define waltgov_run_callback		uag_run_callback
++
+ static inline unsigned int uag_get_ravg_window(void)
+ {
+ 	return READ_ONCE(*uag_sched_ravg_window_ptr);
+@@ -270,8 +319,12 @@ static int __nocfi uag_resolve_walt_symbols(void)
+ 	uag_sched_ravg_window_ptr = (unsigned int *)lookup("sched_ravg_window");
+ 	uag_fmax_cap_ptr = (unsigned int (*)[MAX_CLUSTERS])lookup("fmax_cap");
+ 	uag_cpu_util_freq_walt_fn = (uag_cpu_util_freq_walt_t)lookup("cpu_util_freq_walt");
++	uag_walt_sched_clock_fn = (uag_walt_sched_clock_t)lookup("walt_sched_clock");
++	uag_walt_rq_ptr = (struct walt_rq __percpu *)lookup("walt_rq");
++	uag_waltgov_cb_ptr = (struct waltgov_callback * __percpu *)lookup("waltgov_cb_data");
+ 
+-	if (!uag_sched_ravg_window_ptr || !uag_fmax_cap_ptr || !uag_cpu_util_freq_walt_fn) {
++	if (!uag_sched_ravg_window_ptr || !uag_fmax_cap_ptr || !uag_cpu_util_freq_walt_fn ||
++	    !uag_walt_sched_clock_fn || !uag_walt_rq_ptr || !uag_waltgov_cb_ptr) {
+ 		pr_err("failed to resolve WALT symbols (ravg=%px fmax=%px util=%px)\n",
+ 			uag_sched_ravg_window_ptr, uag_fmax_cap_ptr, uag_cpu_util_freq_walt_fn);
+ 		return -ENOENT;
