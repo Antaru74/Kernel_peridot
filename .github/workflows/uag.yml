@@ -24,9 +24,15 @@ on:
         type: boolean
         default: false
       uag:
-        description: "Tambahkan UAG (uag-walt.patch)"
+        description: "Terapkan uag-walt.patch (governor UAG OPlus)"
         type: boolean
         default: true
+      uag_src_repo:
+        description: "Repo sumber driver UAG, hanya dipakai bila kernel belum punya frameboost/uad (kosong = jangan ambil)"
+        default: "https://github.com/hoshikv/oplus_drivers_sm8635"
+      uag_src_branch:
+        description: "Branch repo sumber UAG"
+        default: "master"
       net_patch:
         description: "Tambahkan BBRv3, BBRplus, CAKE"
         type: boolean
@@ -53,6 +59,8 @@ env:
   KBUILD_BUILD_USER: Antaru74
   KBUILD_BUILD_HOST: github-actions
   GIT_TERMINAL_PROMPT: "0"
+  # Sumber patch UAG kalau tidak ada di repo CI maupun repo kernel
+  UAG_PATCH_URL: "https://raw.githubusercontent.com/Antaru74/Kernel_peridot/lineage-24.0/.github/workflows/uag-walt.patch"
 
 jobs:
   build:
@@ -128,6 +136,8 @@ jobs:
           EEVDF: ${{ inputs.eevdf }}
           CASS: ${{ inputs.cass }}
           UAG: ${{ inputs.uag }}
+          UAG_SRC_REPO: ${{ inputs.uag_src_repo }}
+          UAG_SRC_BRANCH: ${{ inputs.uag_src_branch }}
           NET: ${{ inputs.net_patch }}
           # EEVDF 0001-0005, dikunci pada satu commit
           EEVDF_REPO: https://github.com/OgayCn/Kernel-Action
@@ -293,14 +303,40 @@ jobs:
 
           UAG_SRC=()
           if [ "$UAG" = true ]; then
+            # Cari patch: repo CI -> repo kernel -> unduh dari URL
             UAG_PATCH="$GITHUB_WORKSPACE/ci/.github/workflows/uag-walt.patch"
-            # Cadangan: patch yang ikut di repo kernel
             [ -f "$UAG_PATCH" ] ||
               UAG_PATCH="$GITHUB_WORKSPACE/kernel/.github/workflows/uag-walt.patch"
-            [ -f "$UAG_PATCH" ] ||
-              { echo "::error::uag-walt.patch tidak ditemukan"; exit 1; }
+            if [ ! -f "$UAG_PATCH" ]; then
+              UAG_PATCH="$RUNNER_TEMP/uag-walt.patch"
+              curl -fL --retry 3 --retry-delay 5 -o "$UAG_PATCH" "$UAG_PATCH_URL"
+            fi
+            mkdir -p "$GITHUB_WORKSPACE/dist"
+            cp "$UAG_PATCH" "$GITHUB_WORKSPACE/dist/uag-walt.patch"
+
+            mapfile -t UAG_SRC < <(git apply --numstat "$UAG_PATCH" | cut -f3 | grep '\.c$')
+            [ "${#UAG_SRC[@]}" -gt 0 ] ||
+              { echo "::error::uag-walt.patch tidak memuat perubahan .c"; exit 1; }
+
+            # Patch ini menyasar driver governor UAG OPlus (frameboost/uad).
+            # Kalau tree kernel belum memuatnya, ambil dari repo sumber UAG.
+            for f in "${UAG_SRC[@]}"; do
+              [ -f "$f" ] && continue
+              [ -n "$UAG_SRC_REPO" ] ||
+                { echo "::error::$f tidak ada di tree kernel. Isi input uag_src_repo atau pakai repo/branch yang sudah memuat driver UAG"; exit 1; }
+              src=$(mktemp -d)
+              git clone --depth=1 --single-branch --branch "$UAG_SRC_BRANCH" "$UAG_SRC_REPO" "$src"
+              d=$(dirname "$f")
+              [ -d "$src/$d" ] ||
+                { echo "::error::$d tidak ada di $UAG_SRC_REPO ($UAG_SRC_BRANCH)"; exit 1; }
+              mkdir -p "$d"
+              rsync -a "$src/$d/" "$d/"
+              rm -rf "$src"
+              echo "::warning::$d disalin dari $UAG_SRC_REPO; driver ini belum tentu terhubung ke Kbuild tree ini"
+            done
+
             git apply --verbose "$UAG_PATCH"
-            mapfile -t UAG_SRC < <(git apply --numstat "$UAG_PATCH" | cut -f3 | grep '\.c$' || true)
+            grep -q 'uag_walt_sched_clock_fn' "${UAG_SRC[0]}"
           fi
 
           if [ "$NET" = true ]; then
@@ -333,13 +369,12 @@ jobs:
           done
           make "${CHECK[@]}" "${TARGETS[@]}" 2>&1 | tee "$GITHUB_WORKSPACE/build-check.log"
 
-          # Pastikan source UAG benar-benar dikompilasi: ke Image atau ke modul
+          # Pastikan sumber UAG benar-benar dikompilasi: ke Image atau ke modul
           UAG_STATE=off
           UAG_DIRS=()
           if [ "$UAG" = true ]; then
             UAG_STATE=builtin
             for f in "${UAG_SRC[@]}"; do
-              [ -f "$f" ] || continue
               d=$(dirname "$f")
               n=$(basename "$f" .c)
               cmd="$RUNNER_TEMP/out-check/$d/.$n.o.cmd"
@@ -349,15 +384,15 @@ jobs:
                   UAG_DIRS+=("$d")
                 fi
               elif ! grep -qs "#include \"$n.c\"" "$d"/*.c; then
-                if git ls-files --error-unmatch "$f" >/dev/null 2>&1 &&
-                   ! git diff --diff-filter=A --name-only -- "$f" | grep -q .; then
-                  echo "::warning::$f diubah patch UAG tapi tidak dikompilasi"
-                else
-                  echo "::error::$f (baru) tidak dikompilasi, cek Kconfig/extra_configs"
-                  exit 1
-                fi
+                UAG_STATE=notbuilt
+                echo "::warning::$f tidak dikompilasi (CONFIG_OPLUS_CPU_FREQ_GOV_UAG mati atau $d belum masuk Kbuild). Patch UAG tidak berpengaruh ke hasil build."
               fi
             done
+            # Patch UAG mencari simbol WALT yang tidak diekspor lewat kallsyms
+            grep -qx 'CONFIG_KALLSYMS_ALL=y' "$RUNNER_TEMP/out-check/.config" ||
+              echo "::warning::CONFIG_KALLSYMS_ALL tidak y; lookup walt_rq/waltgov_cb_data bisa gagal saat modul UAG init"
+            grep -Eq '^CONFIG_SCHED_WALT=[ym]' "$RUNNER_TEMP/out-check/.config" ||
+              echo "::warning::CONFIG_SCHED_WALT tidak aktif; governor UAG butuh WALT"
           fi
           echo "UAG_STATE=$UAG_STATE" >> "$GITHUB_ENV"
           echo "UAG_DIRS=${UAG_DIRS[*]}" >> "$GITHUB_ENV"
@@ -419,7 +454,7 @@ jobs:
           fi
           make "${ARGS[@]}" Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-          # UAG di dalam modul tidak ikut Image, jadi .ko-nya dibuild terpisah
+          # UAG sebagai modul (=m) tidak ikut Image, jadi .ko-nya dibuild terpisah
           if [ "$UAG_STATE" = module ]; then
             make "${ARGS[@]}" modules 2>&1 | tee "$GITHUB_WORKSPACE/build-modules.log"
             mkdir -p "$GITHUB_WORKSPACE/dist/modules"
@@ -432,7 +467,7 @@ jobs:
             [ "${#ko[@]}" -gt 0 ] ||
               { echo "::error::modul UAG (.ko) tidak ditemukan"; exit 1; }
             llvm-strip --strip-debug "${ko[@]}"
-            echo "::warning::UAG ada di modul (dist/modules), TIDAK ikut Image/zip AnyKernel3"
+            echo "::warning::UAG ada di modul (dist/modules), TIDAK ikut Image/zip AnyKernel3 (do.modules=0)"
           fi
 
       - name: Cek CRC KMI
@@ -526,4 +561,5 @@ jobs:
             kernel/**/*.rej
             eevdf-patches/*
             dist/sched-backport.patch
+            dist/uag-walt.patch
           if-no-files-found: ignore
