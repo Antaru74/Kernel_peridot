@@ -381,14 +381,12 @@ jobs:
           set -euo pipefail
           # 1. Hapus -Werror dari semua Makefile/Kbuild modul OPlus
           #    (sumber vendor OPlus men-set -Werror langsung di Makefile modul)
-          find oplus -type f \( -name Makefile -o -name Kbuild \) | while read -r f; do
-            sed -i -E \
-              -e 's/-Werror=[a-z_, -]+//g' \
-              -e 's/-Werror//g' \
-              -e 's/-Wno-error[[:space:]]*/ /g' \
-              "$f"
-          done
-          sisa=$(grep -rl '\-Werror' --include=Makefile --include=Kbuild oplus 2>/dev/null | wc -l)
+          find oplus -type f \( -name Makefile -o -name Kbuild \) -print0 |
+            xargs -0 -r sed -i -E \
+              's/-Werror(=[A-Za-z0-9_=-]+|-implicit-function-declaration)?//g'
+          # grep keluar dengan status 1 bila tidak ada yang cocok (justru hasil
+          # yang diharapkan), jadi harus diredam agar pipefail tidak membunuh step
+          sisa=$({ grep -rl -e '-Werror' --include=Makefile --include=Kbuild oplus || true; } | wc -l)
           echo "Sisa Makefile/Kbuild OPlus yang masih mengandung -Werror: $sisa"
 
           # 2. Tambahkan KBUILD_CFLAGS global -Wno-error ke kernel/Makefile
