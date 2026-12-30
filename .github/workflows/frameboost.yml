@@ -39,7 +39,7 @@ on:
         default: "master"
       modules:
         description: "Daftar .ko (urutan = urutan insmod); oplus_fbg_ctrl selalu ditambahkan di akhir"
-        default: "oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt oplus_bsp_frame_boost oplus_bsp_qos_sched oplus_bsp_schedinfo oplus_bsp_cpufreq_health oplus_bsp_task_load oplus_bsp_task_sched cpufreq_uag ua_cpu_ioctl cpufreq_bouncing cpufreq_effiency oplus_bsp_cpu_game oplus_bsp_game_opt oplus_bsp_waker_identify oplus_bsp_task_cpustats oplus_bsp_omrg oplus_afs_config oplus_bsp_level_protect"
+        default: "oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt oplus_bsp_frame_boost oplus_bsp_qos_sched oplus_bsp_schedinfo oplus_bsp_cpufreq_health oplus_bsp_task_load oplus_bsp_task_sched cpufreq_bouncing cpufreq_effiency oplus_bsp_cpu_game oplus_bsp_game_opt oplus_bsp_waker_identify oplus_bsp_task_cpustats oplus_bsp_omrg oplus_afs_config oplus_bsp_level_protect"
       strict:
         description: "STRICT=1: gagal build satu modul = abort"
         type: boolean
@@ -669,7 +669,7 @@ jobs:
           set -e
           # Modul inti yang WAJIB ada
           for m in oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt \
-                   oplus_bsp_frame_boost cpufreq_uag oplus_fbg_ctrl; do
+                   oplus_bsp_frame_boost oplus_fbg_ctrl; do
             test -s "oplus/dist/$m.ko" ||
               { echo "::error::$m.ko gagal dibangun (cek log)"; exit 1; }
           done
@@ -747,21 +747,16 @@ jobs:
             else
               echo "GAGAL $m"
               case "$m" in
-                oplus_bsp_sched_assist|oplus_bsp_eas_opt|oplus_bsp_frame_boost|cpufreq_uag)
+                oplus_bsp_sched_assist|oplus_bsp_eas_opt|oplus_bsp_frame_boost)
                   fail_core=1 ;;
               esac
             fi
           done < "$MODDIR/modules.load"
           [ "$fail_core" = 1 ] && { echo "modul inti gagal, berhenti"; exit 1; }
 
-          if [ ! -f "$DIR/no_uag" ]; then
-            for p in /sys/devices/system/cpu/cpufreq/policy*; do
-              [ -f "$p/scaling_available_governors" ] || continue
-              if grep -qw uag "$p/scaling_available_governors"; then
-                echo uag > "$p/scaling_governor" && echo "uag aktif: $p"
-              fi
-            done
-          fi
+          for p in /sys/devices/system/cpu/cpufreq/policy*; do
+            [ -f "$p/scaling_governor" ] && echo "governor $(basename $p): $(cat $p/scaling_governor)"
+          done
 
           [ -w /proc/sys/fbg/frame_boost_enabled ] && echo 1 > /proc/sys/fbg/frame_boost_enabled
 
@@ -858,7 +853,7 @@ jobs:
             for tid in $MARKED; do wr "p $tid 0" "$SA/ux_task"; done
             MARKED=""
             fbg_release
-            [ "$GAME" = 1 ] && { wr 0 /proc/uag/is_game_scene; GAME=0; }
+            GAME=0
           }
 
           fbg_app() {
@@ -911,7 +906,7 @@ jobs:
               esac
             done
             wr "p $pid 130" "$SA/ux_task"; MARKED="$MARKED $pid"
-            if [ "$isgame" = 1 ]; then wr 1 /proc/uag/is_game_scene; GAME=1; fi
+            [ "$isgame" = 1 ] && GAME=1
             log "top=$base pid=$pid game=$isgame"
             fbg_app "$pid"
             wr 129 "$SA/sched_assist_scene"
@@ -979,7 +974,6 @@ jobs:
           - insmod berurutan sesuai modules.load saat late_start, lalu daemon fbd.
           - Log: /data/adb/frameboost/boot.log dan fbd.log
           - Disable: touch /data/adb/frameboost/disable lalu reboot.
-          - Tanpa governor uag: touch /data/adb/frameboost/no_uag
           - Daftar game manual: salin games.list.example ke /data/adb/frameboost/games.list
           - Cek frame group: cat /proc/oplus_fbg/groups
           - Modul HANYA cocok dengan kernel hasil workflow yang sama
