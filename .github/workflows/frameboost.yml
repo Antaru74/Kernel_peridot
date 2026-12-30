@@ -376,45 +376,53 @@ jobs:
           git clone --depth=1 --single-branch --branch "$OPLUS_BRANCH" "$OPLUS_REPO" oplus
           git -C oplus log -1 --format='Commit: %h %s'
 
-      - name: Buang -Werror dari Makefile modul OPlus
-        working-directory: oplus
+      - name: Matikan semua -Werror untuk modul OPlus
         run: |
           set -euo pipefail
-          # Sumber vendor OPlus meng-compile modul dengan -Werror di Makefile
-          # mereka sendiri (bukan dari CONFIG_WERROR). Warning kecil seperti
-          # '/*' di dalam komentar blok menjadi error fatal. Buang flag itu
-          # dari semua Makefile/Kbuild; build.sh lalu menyalin versi bersih
-          # ke staging.
-          find . -name Makefile -o -name Kbuild | while read -r f; do
-            sed -i -e 's/-Werror=[a-z,_-]*//g' -e 's/-Werror//g' "$f"
+          # 1. Hapus -Werror dari semua Makefile/Kbuild modul OPlus
+          #    (sumber vendor OPlus men-set -Werror langsung di Makefile modul)
+          find oplus -type f \( -name Makefile -o -name Kbuild \) | while read -r f; do
+            sed -i -E \
+              -e 's/-Werror=[a-z_, -]+//g' \
+              -e 's/-Werror//g' \
+              -e 's/-Wno-error[[:space:]]*/ /g' \
+              "$f"
           done
-          n=$(grep -rl '\-Werror' --include=Makefile --include=Kbuild . 2>/dev/null | wc -l)
-          echo "sisa file mengandung -Werror: $n"
+          sisa=$(grep -rl '\-Werror' --include=Makefile --include=Kbuild oplus 2>/dev/null | wc -l)
+          echo "Sisa Makefile/Kbuild OPlus yang masih mengandung -Werror: $sisa"
 
-      - name: Matikan CONFIG_WERROR untuk build modul OPlus
-        working-directory: kernel
-        run: |
-          set -eo pipefail
-          ARGS=(O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ "-j$(nproc)")
-          # Image, Module.symvers, dan walt-extra.symvers sudah dibuat
-          # sebelumnya, jadi mematikan WERROR tidak mengubah ABI/CRC.
-          scripts/config --file out/.config -d WERROR
-          make "${ARGS[@]}" olddefconfig
-          if grep -q '^CONFIG_WERROR=y' out/.config; then
-            echo "::error::CONFIG_WERROR masih aktif setelah olddefconfig"
-            exit 1
+          # 2. Tambahkan KBUILD_CFLAGS global -Wno-error ke kernel/Makefile
+          #    agar semua kompilasi (termasuk modul external) toleran terhadap warning
+          cat >> kernel/Makefile <<'EOF'
+
+          # === FrameBoost module build: disable -Werror ===
+          KBUILD_CFLAGS += -Wno-error -Wno-frame-larger-than -Wno-unused-function
+          KBUILD_CFLAGS_KERNEL += -Wno-error
+          KBUILD_CFLAGS_MODULE += -Wno-error
+          KBUILD_AFLAGS += -Wno-error
+          EOF
+          echo "Kernel Makefile di-patch dengan -Wno-error"
+          tail -10 kernel/Makefile
+
+          # 3. Patch build.sh OPlus agar meneruskan KCFLAGS tambahan dari env
+          #    (build.sh set KCFLAGS="$kcflags", kita perlu preserve KCFLAGS dari env)
+          if [ -f oplus/build.sh ]; then
+            # Ganti 'KCFLAGS="$kcflags"' menjadi 'KCFLAGS="$kcflags $OPLUS_EXTRA_KCFLAGS"'
+            sed -i 's|KCFLAGS="\$kcflags"|KCFLAGS="\$kcflags \$OPLUS_EXTRA_KCFLAGS"|g' oplus/build.sh
+            echo "build.sh OPlus di-patch untuk menerima OPLUS_EXTRA_KCFLAGS"
           fi
-          echo "CONFIG_WERROR dimatikan; lanjut build modul OPlus"
 
       - name: Build semua modul OPlus (build.sh hoshikv)
         env:
           STRICT_IN: ${{ inputs.strict }}
+          OPLUS_EXTRA_KCFLAGS: "-Wno-error -Wno-frame-larger-than -Wno-unused-function -Wno-comment -Wno-macro-redefined -Wno-incompatible-pointer-types-discards-qualifiers"
         run: |
           set -eo pipefail
           STRICT=0; [ "$STRICT_IN" = true ] && STRICT=1
           KERNEL_DIR="$GITHUB_WORKSPACE/kernel" \
           OUT="$GITHUB_WORKSPACE/kernel/out" \
           CLANG_PREBUILT="$CLANG_DIR" \
+          KCFLAGS="-Wno-error -Wno-frame-larger-than -Wno-unused-function -Wno-comment -Wno-macro-redefined" \
           STRICT="$STRICT" \
           bash oplus/build.sh 2>&1 | tee "$GITHUB_WORKSPACE/modules-build.log"
 
@@ -456,173 +464,173 @@ jobs:
 
           static bool grp_ok(int grp)
           {
-              if (!is_fbg(grp))
-                  return false;
-              if (is_multi_frame_fbg(grp) && !is_active_multi_frame_fbg(grp))
-                  return false;
-              return true;
+          	if (!is_fbg(grp))
+          		return false;
+          	if (is_multi_frame_fbg(grp) && !is_active_multi_frame_fbg(grp))
+          		return false;
+          	return true;
           }
 
           static void set_res(int val)
           {
-              snprintf(last_result, sizeof(last_result), "%d\n", val);
+          	snprintf(last_result, sizeof(last_result), "%d\n", val);
           }
 
           static ssize_t ctrl_write(struct file *file, const char __user *ubuf,
-                                    size_t count, loff_t *ppos)
+          			  size_t count, loff_t *ppos)
           {
-              char buf[CMD_MAX];
-              char cmd[16] = {0};
-              int a = 0, b = 0, c = 0, d = -1;
-              int n, ret = 0;
+          	char buf[CMD_MAX];
+          	char cmd[16] = {0};
+          	int a = 0, b = 0, c = 0, d = -1;
+          	int n, ret = 0;
 
-              if (!count || count >= sizeof(buf))
-                  return -EINVAL;
-              if (copy_from_user(buf, ubuf, count))
-                  return -EFAULT;
-              buf[count] = '\0';
+          	if (!count || count >= sizeof(buf))
+          		return -EINVAL;
+          	if (copy_from_user(buf, ubuf, count))
+          		return -EFAULT;
+          	buf[count] = '\0';
 
-              mutex_lock(&ctrl_lock);
-              n = sscanf(buf, "%15s %d %d %d %d", cmd, &a, &b, &c, &d);
-              if (n < 1) {
-                  ret = -EINVAL;
-                  goto out;
-              }
+          	mutex_lock(&ctrl_lock);
+          	n = sscanf(buf, "%15s %d %d %d %d", cmd, &a, &b, &c, &d);
+          	if (n < 1) {
+          		ret = -EINVAL;
+          		goto out;
+          	}
 
-              if (!strcmp(cmd, "alloc")) {
-                  ret = alloc_multi_fbg();
-              } else if (!strcmp(cmd, "static") && n >= 2) {
-                  ret = is_multi_frame_fbg(a) ? set_static_fbg(a) : -EINVAL;
-              } else if (!strcmp(cmd, "free") && n >= 2) {
-                  if (is_multi_frame_fbg(a)) { release_multi_fbg(a); ret = 0; }
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "sf") && n >= 3) {
-                  set_sf_thread(a, b);
-              } else if (!strcmp(cmd, "re") && n >= 3) {
-                  set_renderengine_thread(a, b);
-              } else if (!strcmp(cmd, "ui") && n >= 4) {
-                  if (grp_ok(a)) set_ui_thread(a, b, c); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "render") && n >= 4) {
-                  if (grp_ok(a)) set_render_thread(a, b, c); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "hwui") && n >= 5) {
-                  if (grp_ok(a)) set_hwui_thread(a, b, c, d); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "related") && n >= 5) {
-                  if (grp_ok(a))
-                      ret = add_rm_related_frame_task(a, b, c, d, 0, 0) ? 0 : -EIO;
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "clear") && n >= 2) {
-                  if (grp_ok(a)) clear_all_static_frame_task_lock(a); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "game") && n >= 3) {
-                  ret = add_task_to_game_frame_group(a, b) ? 0 : -EIO;
-              } else if (!strcmp(cmd, "fps") && n >= 3) {
-                  if (grp_ok(a)) ret = set_frame_rate(a, b) ? 0 : -EIO;
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "getfps") && n >= 2) {
-                  ret = grp_ok(a) ? get_frame_rate(a) : -EINVAL;
-              } else if (!strcmp(cmd, "margin") && n >= 3) {
-                  if (grp_ok(a)) ret = set_frame_margin(a, b); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "minutil") && n >= 3) {
-                  if (grp_ok(a)) ret = set_frame_util_min(a, b, c > 0);
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "state") && n >= 3) {
-                  if (grp_ok(a)) set_frame_state(a, b, c, d); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "stune") && n >= 4) {
-                  if (grp_ok(a)) fbg_set_stune_boost(c, a, b); else ret = -EINVAL;
-              } else if (!strcmp(cmd, "getstune") && n >= 3) {
-                  ret = grp_ok(a) ? fbg_get_stune_boost(a, b) : -EINVAL;
-              } else if (!strcmp(cmd, "window") && n >= 3) {
-                  if (grp_ok(a) && b > 0) set_frame_group_window_size(a, b);
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "rollover") && n >= 2) {
-                  if (grp_ok(a)) ret = rollover_frame_group_window(a);
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "policyutil") && n >= 3) {
-                  if (grp_ok(a)) fbg_set_group_policy_util(a, b);
-                  else ret = -EINVAL;
-              } else if (!strcmp(cmd, "getgrp") && n >= 2) {
-                  ret = task_get_frame_group_id(a);
-              } else if (!strcmp(cmd, "getui") && n >= 2) {
-                  ret = grp_ok(a) ? get_frame_group_ui(a) : -EINVAL;
-              } else if (!strcmp(cmd, "enabled")) {
-                  ret = frame_boost_enabled() ? 1 : 0;
-              } else {
-                  ret = -EINVAL;
-              }
+          	if (!strcmp(cmd, "alloc")) {
+          		ret = alloc_multi_fbg();
+          	} else if (!strcmp(cmd, "static") && n >= 2) {
+          		ret = is_multi_frame_fbg(a) ? set_static_fbg(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "free") && n >= 2) {
+          		if (is_multi_frame_fbg(a)) { release_multi_fbg(a); ret = 0; }
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "sf") && n >= 3) {
+          		set_sf_thread(a, b);
+          	} else if (!strcmp(cmd, "re") && n >= 3) {
+          		set_renderengine_thread(a, b);
+          	} else if (!strcmp(cmd, "ui") && n >= 4) {
+          		if (grp_ok(a)) set_ui_thread(a, b, c); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "render") && n >= 4) {
+          		if (grp_ok(a)) set_render_thread(a, b, c); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "hwui") && n >= 5) {
+          		if (grp_ok(a)) set_hwui_thread(a, b, c, d); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "related") && n >= 5) {
+          		if (grp_ok(a))
+          			ret = add_rm_related_frame_task(a, b, c, d, 0, 0) ? 0 : -EIO;
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "clear") && n >= 2) {
+          		if (grp_ok(a)) clear_all_static_frame_task_lock(a); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "game") && n >= 3) {
+          		ret = add_task_to_game_frame_group(a, b) ? 0 : -EIO;
+          	} else if (!strcmp(cmd, "fps") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_rate(a, b) ? 0 : -EIO;
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getfps") && n >= 2) {
+          		ret = grp_ok(a) ? get_frame_rate(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "margin") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_margin(a, b); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "minutil") && n >= 3) {
+          		if (grp_ok(a)) ret = set_frame_util_min(a, b, c > 0);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "state") && n >= 3) {
+          		if (grp_ok(a)) set_frame_state(a, b, c, d); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "stune") && n >= 4) {
+          		if (grp_ok(a)) fbg_set_stune_boost(c, a, b); else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getstune") && n >= 3) {
+          		ret = grp_ok(a) ? fbg_get_stune_boost(a, b) : -EINVAL;
+          	} else if (!strcmp(cmd, "window") && n >= 3) {
+          		if (grp_ok(a) && b > 0) set_frame_group_window_size(a, b);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "rollover") && n >= 2) {
+          		if (grp_ok(a)) ret = rollover_frame_group_window(a);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "policyutil") && n >= 3) {
+          		if (grp_ok(a)) fbg_set_group_policy_util(a, b);
+          		else ret = -EINVAL;
+          	} else if (!strcmp(cmd, "getgrp") && n >= 2) {
+          		ret = task_get_frame_group_id(a);
+          	} else if (!strcmp(cmd, "getui") && n >= 2) {
+          		ret = grp_ok(a) ? get_frame_group_ui(a) : -EINVAL;
+          	} else if (!strcmp(cmd, "enabled")) {
+          		ret = frame_boost_enabled() ? 1 : 0;
+          	} else {
+          		ret = -EINVAL;
+          	}
 
           out:
-              set_res(ret);
-              mutex_unlock(&ctrl_lock);
-              return count;
+          	set_res(ret);
+          	mutex_unlock(&ctrl_lock);
+          	return count;
           }
 
           static ssize_t ctrl_read(struct file *file, char __user *ubuf,
-                                   size_t count, loff_t *ppos)
+          			 size_t count, loff_t *ppos)
           {
-              return simple_read_from_buffer(ubuf, count, ppos,
-                                             last_result, strlen(last_result));
+          	return simple_read_from_buffer(ubuf, count, ppos,
+          				       last_result, strlen(last_result));
           }
 
           static const struct proc_ops ctrl_ops = {
-              .proc_write  = ctrl_write,
-              .proc_read   = ctrl_read,
-              .proc_lseek  = default_llseek,
+          	.proc_write	= ctrl_write,
+          	.proc_read	= ctrl_read,
+          	.proc_lseek	= default_llseek,
           };
 
           static int groups_open(struct inode *inode, struct file *file)
           {
-              return single_open(file, info_show, NULL);
+          	return single_open(file, info_show, NULL);
           }
 
           static const struct proc_ops groups_ops = {
-              .proc_open    = groups_open,
-              .proc_read    = seq_read,
-              .proc_lseek   = seq_lseek,
-              .proc_release = single_release,
+          	.proc_open	= groups_open,
+          	.proc_read	= seq_read,
+          	.proc_lseek	= seq_lseek,
+          	.proc_release	= single_release,
           };
 
           static int consts_show(struct seq_file *m, void *v)
           {
-              seq_printf(m, "sf_grp=%d\n", SF_FRAME_GROUP_ID);
-              seq_printf(m, "game_grp=%d\n", GAME_FRAME_GROUP_ID);
-              seq_printf(m, "ims_grp=%d\n", INPUTMETHOD_FRAME_GROUP_ID);
-              seq_printf(m, "multi_base=%d\n", MULTI_FBG_ID);
-              seq_printf(m, "multi_num=%d\n", MULTI_FBG_NUM);
-              seq_printf(m, "max_grp=%d\n", MAX_NUM_FBG_ID);
-              seq_printf(m, "frame_start=%d\n", FRAME_START);
-              seq_printf(m, "frame_end=%d\n", FRAME_END);
-              return 0;
+          	seq_printf(m, "sf_grp=%d\n", SF_FRAME_GROUP_ID);
+          	seq_printf(m, "game_grp=%d\n", GAME_FRAME_GROUP_ID);
+          	seq_printf(m, "ims_grp=%d\n", INPUTMETHOD_FRAME_GROUP_ID);
+          	seq_printf(m, "multi_base=%d\n", MULTI_FBG_ID);
+          	seq_printf(m, "multi_num=%d\n", MULTI_FBG_NUM);
+          	seq_printf(m, "max_grp=%d\n", MAX_NUM_FBG_ID);
+          	seq_printf(m, "frame_start=%d\n", FRAME_START);
+          	seq_printf(m, "frame_end=%d\n", FRAME_END);
+          	return 0;
           }
 
           static int consts_open(struct inode *inode, struct file *file)
           {
-              return single_open(file, consts_show, NULL);
+          	return single_open(file, consts_show, NULL);
           }
 
           static const struct proc_ops consts_ops = {
-              .proc_open    = consts_open,
-              .proc_read    = seq_read,
-              .proc_lseek   = seq_lseek,
-              .proc_release = single_release,
+          	.proc_open	= consts_open,
+          	.proc_read	= seq_read,
+          	.proc_lseek	= seq_lseek,
+          	.proc_release	= single_release,
           };
 
           static int __init fbg_ctrl_init(void)
           {
-              fbg_dir = proc_mkdir(PROC_DIR, NULL);
-              if (!fbg_dir)
-                  return -ENOMEM;
-              if (!proc_create("ctrl", 0660, fbg_dir, &ctrl_ops) ||
-                  !proc_create("groups", 0444, fbg_dir, &groups_ops) ||
-                  !proc_create("consts", 0444, fbg_dir, &consts_ops)) {
-                  remove_proc_subtree(PROC_DIR, NULL);
-                  return -ENOMEM;
-              }
-              pr_info("fbg_ctrl: /proc/%s siap\n", PROC_DIR);
-              return 0;
+          	fbg_dir = proc_mkdir(PROC_DIR, NULL);
+          	if (!fbg_dir)
+          		return -ENOMEM;
+          	if (!proc_create("ctrl", 0660, fbg_dir, &ctrl_ops) ||
+          	    !proc_create("groups", 0444, fbg_dir, &groups_ops) ||
+          	    !proc_create("consts", 0444, fbg_dir, &consts_ops)) {
+          		remove_proc_subtree(PROC_DIR, NULL);
+          		return -ENOMEM;
+          	}
+          	pr_info("fbg_ctrl: /proc/%s siap\n", PROC_DIR);
+          	return 0;
           }
 
           static void __exit fbg_ctrl_exit(void)
           {
-              remove_proc_subtree(PROC_DIR, NULL);
+          	remove_proc_subtree(PROC_DIR, NULL);
           }
 
           module_init(fbg_ctrl_init);
@@ -633,7 +641,7 @@ jobs:
 
           cat > "$M/Makefile" <<'EOS'
           obj-m += oplus_fbg_ctrl.o
-          ccflags-y += -I$(src)
+          ccflags-y += -I$(src) -Wno-error
           EOS
 
           FEAT="-DCONFIG_OPLUS_SYSTEM_KERNEL_QCOM=1 \
@@ -661,11 +669,13 @@ jobs:
           MODULES: ${{ inputs.modules }}
         run: |
           set -e
+          # Modul inti yang WAJIB ada
           for m in oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt \
                    oplus_bsp_frame_boost cpufreq_uag oplus_fbg_ctrl; do
             test -s "oplus/dist/$m.ko" ||
               { echo "::error::$m.ko gagal dibangun (cek log)"; exit 1; }
           done
+          # Modul opsional: hanya warning kalau tidak ada
           for m in $MODULES; do
             [ -s "oplus/dist/$m.ko" ] || echo "::warning::$m.ko tidak ada, dilewati"
           done
