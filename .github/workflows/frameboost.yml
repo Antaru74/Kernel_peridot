@@ -39,7 +39,7 @@ on:
         default: "master"
       modules:
         description: "Daftar .ko (urutan = urutan insmod); oplus_fbg_ctrl selalu ditambahkan di akhir"
-        default: "oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt oplus_bsp_frame_boost oplus_bsp_qos_sched oplus_bsp_schedinfo oplus_bsp_cpufreq_health oplus_bsp_task_load oplus_bsp_task_sched cpufreq_bouncing cpufreq_effiency oplus_bsp_cpu_game oplus_bsp_game_opt oplus_bsp_waker_identify oplus_bsp_task_cpustats oplus_bsp_omrg oplus_afs_config oplus_bsp_level_protect"
+        default: "oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt oplus_bsp_frame_boost oplus_bsp_qos_sched oplus_bsp_schedinfo oplus_bsp_cpufreq_health oplus_bsp_task_load oplus_bsp_task_sched cpufreq_uag ua_cpu_ioctl cpufreq_bouncing cpufreq_effiency oplus_bsp_cpu_game oplus_bsp_game_opt oplus_bsp_waker_identify oplus_bsp_task_cpustats oplus_bsp_omrg oplus_afs_config oplus_bsp_level_protect"
       strict:
         description: "STRICT=1: gagal build satu modul = abort"
         type: boolean
@@ -376,6 +376,13 @@ jobs:
           git clone --depth=1 --single-branch --branch "$OPLUS_BRANCH" "$OPLUS_REPO" oplus
           git -C oplus log -1 --format='Commit: %h %s'
 
+      - name: Patch uag (simbol WALT yang tidak diekspor)
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/kernel/.github/workflows/uag-walt.patch"
+          [ -f "$P" ] || { echo "::error::uag-walt.patch tidak ada di .github/workflows/"; exit 1; }
+          git -C oplus apply --verbose "$P"
+
       - name: Matikan semua -Werror untuk modul OPlus
         run: |
           set -euo pipefail
@@ -669,10 +676,15 @@ jobs:
           set -e
           # Modul inti yang WAJIB ada
           for m in oplus_bsp_schedtune oplus_bsp_sched_assist oplus_bsp_eas_opt \
-                   oplus_bsp_frame_boost oplus_fbg_ctrl; do
+                   oplus_bsp_frame_boost cpufreq_uag oplus_fbg_ctrl; do
             test -s "oplus/dist/$m.ko" ||
               { echo "::error::$m.ko gagal dibangun (cek log)"; exit 1; }
           done
+          # KBUILD_MODPOST_WARN menyembunyikan simbol hilang: cek eksplisit
+          if llvm-nm -u oplus/dist/cpufreq_uag.ko | grep -wE 'walt_rq|walt_sched_clock|waltgov_cb_data'; then
+            echo "::error::cpufreq_uag.ko masih memakai simbol WALT yang tidak diekspor"
+            exit 1
+          fi
           # Modul opsional: hanya warning kalau tidak ada
           for m in $MODULES; do
             [ -s "oplus/dist/$m.ko" ] || echo "::warning::$m.ko tidak ada, dilewati"
@@ -737,11 +749,23 @@ jobs:
           INSMOD=insmod
           command -v insmod >/dev/null 2>&1 || INSMOD=/system/bin/insmod
 
+          # uag dilewati bila diminta, atau bila boot sebelumnya mati saat mencobanya
+          USE_UAG=1
+          [ -f "$DIR/no_uag" ] && USE_UAG=0
+          if [ -f "$DIR/uag_trying" ]; then
+            echo "uag dilewati: percobaan terakhir tidak selesai (hapus $DIR/uag_trying untuk coba lagi)"
+            USE_UAG=0
+          fi
+          [ "$USE_UAG" = 1 ] && { : > "$DIR/uag_trying"; sync; }
+
           fail_core=0
           while read -r m; do
             [ -n "$m" ] || continue
             f="$MODDIR/modules/$m.ko"
             [ -f "$f" ] || { echo "skip $m (file tidak ada)"; continue; }
+            case "$m" in
+              cpufreq_uag|ua_cpu_ioctl) [ "$USE_UAG" = 1 ] || { echo "skip $m (uag nonaktif)"; continue; } ;;
+            esac
             if "$INSMOD" "$f"; then
               echo "ok    $m"
             else
@@ -752,7 +776,22 @@ jobs:
               esac
             fi
           done < "$MODDIR/modules.load"
-          [ "$fail_core" = 1 ] && { echo "modul inti gagal, berhenti"; exit 1; }
+          if [ "$fail_core" = 1 ]; then
+            [ "$USE_UAG" = 1 ] && rm -f "$DIR/uag_trying"
+            echo "modul inti gagal, berhenti"
+            exit 1
+          fi
+
+          if [ "$USE_UAG" = 1 ]; then
+            for p in /sys/devices/system/cpu/cpufreq/policy*; do
+              [ -f "$p/scaling_available_governors" ] || continue
+              if grep -qw uag "$p/scaling_available_governors"; then
+                echo uag > "$p/scaling_governor" && echo "uag aktif: $p"
+              fi
+            done
+            # penanda dihapus setelah 60 detik tanpa crash
+            ( sleep 60; rm -f "$DIR/uag_trying" ) >/dev/null 2>&1 &
+          fi
 
           for p in /sys/devices/system/cpu/cpufreq/policy*; do
             [ -f "$p/scaling_governor" ] && echo "governor $(basename $p): $(cat $p/scaling_governor)"
@@ -760,8 +799,9 @@ jobs:
 
           [ -w /proc/sys/fbg/frame_boost_enabled ] && echo 1 > /proc/sys/fbg/frame_boost_enabled
 
-          if [ -x "$MODDIR/bin/fbd.sh" ]; then
-            nohup "$MODDIR/bin/fbd.sh" >/dev/null 2>&1 &
+          # KernelSU memasang file module dengan mode 0644: jangan andalkan bit executable
+          if [ -f "$MODDIR/bin/fbd.sh" ]; then
+            nohup /system/bin/sh "$MODDIR/bin/fbd.sh" >/dev/null 2>&1 &
             echo "fbd dimulai (pid $!)"
           fi
           echo "selesai"
@@ -819,22 +859,24 @@ jobs:
           get_launcher
 
           top_pid() {
-            p=$(head -n1 /dev/cpuctl/top-app/cgroup.procs 2>/dev/null)
-            [ -z "$p" ] && p=$(head -n1 /dev/cpuset/top-app/cgroup.procs 2>/dev/null)
-            if [ -z "$p" ]; then
-              pkg=$(dumpsys window 2>/dev/null | grep -m1 mCurrentFocus \
-                    | sed 's/.* u[0-9]* //; s/\/.*//; s/}.*//')
-              [ -n "$pkg" ] && p=$(pidof "$pkg" 2>/dev/null | awk '{print $1}')
-            fi
-            case "$p" in ''|*[!0-9]*) p="" ;; esac
-            echo "$p"
+            # App foreground = anggota top-app, oom_score_adj 0, cmdline berupa nama paket.
+            # (PID pertama di cgroup bisa zygote64 dan tidak pernah berubah.)
+            for p in $(cat /dev/cpuctl/top-app/cgroup.procs /dev/cpuset/top-app/cgroup.procs 2>/dev/null); do
+              adj=""; read -r adj 2>/dev/null < "/proc/$p/oom_score_adj"
+              [ "$adj" = 0 ] || continue
+              case "$(tr '\0' '\n' 2>/dev/null < "/proc/$p/cmdline" | head -n1)" in
+                zygote*|usap*|*:*|*/*) ;;
+                *.*) echo "$p"; return ;;
+              esac
+            done
           }
 
           refresh_rate() {
             d=$(dumpsys display 2>/dev/null)
-            r=$(echo "$d" | grep -m1 -o 'fps=[0-9]*' | cut -d= -f2)
-            [ -z "$r" ] && r=$(echo "$d" | grep -m1 -o 'renderFrameRate=[0-9]*' | cut -d= -f2)
+            r=$(echo "$d" | grep -o 'renderFrameRate[ =][0-9]*' | head -n1 | tr -dc '0-9')
+            [ -z "$r" ] && r=$(echo "$d" | grep -o 'fps=[0-9]*' | head -n1 | tr -dc '0-9')
             case "$r" in ''|*[!0-9]*) r=60 ;; esac
+            [ $((r % 10)) -eq 9 ] && r=$((r+1))
             [ "$r" -lt 30 ] && r=60
             [ "$r" -gt 144 ] && r=144
             echo "$r"
@@ -853,7 +895,7 @@ jobs:
             for tid in $MARKED; do wr "p $tid 0" "$SA/ux_task"; done
             MARKED=""
             fbg_release
-            GAME=0
+            [ "$GAME" = 1 ] && { wr 0 /proc/uag/is_game_scene; GAME=0; }
           }
 
           fbg_app() {
@@ -906,7 +948,7 @@ jobs:
               esac
             done
             wr "p $pid 130" "$SA/ux_task"; MARKED="$MARKED $pid"
-            [ "$isgame" = 1 ] && GAME=1
+            if [ "$isgame" = 1 ]; then wr 1 /proc/uag/is_game_scene; GAME=1; fi
             log "top=$base pid=$pid game=$isgame"
             fbg_app "$pid"
             wr 129 "$SA/sched_assist_scene"
@@ -975,6 +1017,8 @@ jobs:
           - Log: /data/adb/frameboost/boot.log dan fbd.log
           - Disable: touch /data/adb/frameboost/disable lalu reboot.
           - Daftar game manual: salin games.list.example ke /data/adb/frameboost/games.list
+          - Tanpa governor uag: touch /data/adb/frameboost/no_uag
+          - Bila boot mati saat memasang uag, boot berikutnya melewatinya (hapus uag_trying untuk coba lagi)
           - Cek frame group: cat /proc/oplus_fbg/groups
           - Modul HANYA cocok dengan kernel hasil workflow yang sama
             (MODVERSIONS menolak CRC beda; gagal load = aman).
