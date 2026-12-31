@@ -690,6 +690,137 @@ jobs:
             [ -s "oplus/dist/$m.ko" ] || echo "::warning::$m.ko tidak ada, dilewati"
           done
 
+      - name: Buat WebUI (webroot + ctl.sh)
+        run: |
+          set -euo pipefail
+          MOD="$GITHUB_WORKSPACE/ksu-module"
+          mkdir -p "$MOD/webroot" "$MOD/bin"
+          cat > "$MOD/bin/ctl.sh" <<'EOS'
+          #!/system/bin/sh
+          # Backend WebUI: status | set <kunci> <nilai> | games | games-set <base64> | restart | log <boot|fbd>
+          M=${0%/bin/*}
+          D=/data/adb/frameboost
+          CPU=/sys/devices/system/cpu/cpufreq
+          FB=/proc/sys/fbg/frame_boost_enabled
+          mkdir -p "$D"
+          on() { [ -f "$D/$1" ] && echo 0 || echo 1; }
+          case "$1" in
+            status)
+              echo "module=$(on disable)"; echo "uag=$(on no_uag)"; echo "touch=$(on no_touch)"; echo "fb=$(on fb_off)"
+              echo "fbd=$(pgrep -f 'bin/fbd\.sh' >/dev/null && echo 1 || echo 0)"
+              echo "trying=$([ -f "$D/uag_trying" ] && echo 1 || echo 0)"
+              echo "governors=$(cat $CPU/policy0/scaling_available_governors 2>/dev/null)"
+              for p in $CPU/policy*; do
+                echo "policy=${p##*/} $(cat $p/scaling_governor) $(cat $p/scaling_cur_freq) $(cat $p/cpuinfo_max_freq)"
+              done ;;
+            set)
+              case "$2" in
+                module) f=disable ;; uag) f=no_uag ;; touch) f=no_touch ;; fb) f=fb_off ;;
+                governor)
+                  grep -qw -- "$3" $CPU/policy0/scaling_available_governors || { echo "governor tidak tersedia" >&2; exit 1; }
+                  for p in $CPU/policy*; do echo "$3" > $p/scaling_governor || exit 1; done
+                  echo "$3" > "$D/governor"; exit 0 ;;
+                *) exit 1 ;;
+              esac
+              if [ "$3" = 1 ]; then
+                rm -f "$D/$f"; [ "$2" = uag ] && rm -f "$D/uag_trying"
+              else
+                : > "$D/$f"
+              fi
+              [ "$2" = fb ] && [ -w $FB ] && echo "$3" > $FB
+              exit 0 ;;
+            games) cat "$D/games.list" 2>/dev/null ;;
+            games-set) echo "$2" | base64 -d > "$D/games.list" ;;
+            restart)
+              pkill -f 'bin/fbd\.sh'; sleep 2
+              [ -f "$D/disable" ] || nohup /system/bin/sh "$M/bin/fbd.sh" >/dev/null 2>&1 & ;;
+            log) case "$2" in boot|fbd) tail -n 40 "$D/$2.log" ;; esac ;;
+          esac
+          EOS
+          cat > "$MOD/webroot/index.html" <<'EOS'
+          <!doctype html>
+          <html lang="id"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <title>Peridot FrameBoost</title>
+          <style>
+          :root{color-scheme:light;--bg:#eef3f2;--fg:#122427;--mut:#587074;--line:#cbd8d7;--acc:#087f72;--warn:#a04b00}
+          @media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e191c;--fg:#e2eeec;--mut:#91aaad;--line:#27393d;--acc:#3fd0ba;--warn:#ffb15c}}
+          body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif;padding:calc(env(safe-area-inset-top) + 20px) 18px calc(env(safe-area-inset-bottom) + 24px)}
+          h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 4px}
+          p{margin:2px 0;color:var(--mut)}
+          .c{margin:14px 0}.c div{display:flex;justify-content:space-between}
+          .c b{font-variant-numeric:tabular-nums}
+          .bar{height:10px;background:var(--line)}.bar i{display:block;height:100%;background:var(--acc)}
+          label{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+          label small{display:block;color:var(--mut)}
+          input[type=checkbox]{width:22px;height:22px;accent-color:var(--acc)}
+          select,button,textarea{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:9px 14px}
+          select option{background:var(--bg)}
+          textarea{box-sizing:border-box;width:100%;min-height:110px}
+          button{margin:8px 8px 0 0;border-color:var(--acc)}
+          pre{font-size:11px;overflow:auto;max-height:260px;white-space:pre-wrap}
+          #note{color:var(--warn)}
+          </style></head><body>
+          <h1>Peridot FrameBoost</h1>
+          <p id="state">Memuat…</p><p id="note"></p>
+          <div id="cpu"></div>
+          <label>Governor CPU<select id="governor"></select></label>
+          <label><span>Frame boost<small>Langsung berlaku</small></span><input type="checkbox" id="fb"></label>
+          <label><span>Boost saat layar disentuh<small>Langsung berlaku</small></span><input type="checkbox" id="touch"></label>
+          <label><span>Muat governor uag<small>Berlaku setelah reboot</small></span><input type="checkbox" id="uag"></label>
+          <label><span>Aktifkan module<small>Berlaku setelah reboot</small></span><input type="checkbox" id="module"></label>
+          <h2>Daftar game</h2><p>Satu nama paket per baris.</p>
+          <textarea id="games" placeholder="com.mobile.legends"></textarea>
+          <button id="save">Simpan daftar</button>
+          <h2>Perawatan</h2>
+          <button id="restart">Mulai ulang fbd</button><button data-log="boot">Log boot</button><button data-log="fbd">Log fbd</button>
+          <pre id="log"></pre>
+          <script>
+          const CTL='sh /data/adb/modules/peridot_frameboost/bin/ctl.sh ';
+          const $=id=>document.getElementById(id);
+          const NAMES={policy0:'Efisiensi',policy3:'Performa',policy7:'Prime'};
+          let n=0;
+          function run(args){return new Promise((ok,fail)=>{
+            if(!window.ksu)return fail(new Error('Buka lewat WebUI di aplikasi root manager.'));
+            const cb='fb_cb'+(n++);
+            window[cb]=(code,out,err)=>{delete window[cb];code===0?ok(out):fail(new Error(err||'Perintah gagal ('+code+')'))};
+            ksu.exec(CTL+args,'{}',cb);
+          })}
+          const show=e=>$('note').textContent=e.message;
+          async function refresh(){
+            const s={},pol=[];
+            (await run('status')).split('\n').forEach(l=>{const i=l.indexOf('=');if(i<0)return;const k=l.slice(0,i),v=l.slice(i+1);k==='policy'?pol.push(v.split(' ')):s[k]=v});
+            $('state').textContent=s.fbd==='1'?'fbd berjalan':'fbd tidak berjalan';
+            if(s.trying==='1')$('note').textContent='Penanda uag_trying ada: baru dimuat, atau boot sebelumnya gagal.';
+            $('cpu').replaceChildren(...pol.map(([p,g,cur,max])=>{
+              const d=document.createElement('div');d.className='c';
+              d.innerHTML='<div><span></span><b></b></div><div class="bar"><i></i></div>';
+              d.querySelector('span').textContent=(NAMES[p]||p)+', '+g;
+              d.querySelector('b').textContent=Math.round(cur/1000)+' MHz';
+              d.querySelector('i').style.width=Math.min(100,100*cur/max)+'%';
+              return d}));
+            const sel=$('governor');
+            if(document.activeElement!==sel){
+              sel.replaceChildren(...(s.governors||'').trim().split(/\s+/).map(g=>new Option(g,g)));
+              if(pol[0])sel.value=pol[0][1];
+            }
+            ['fb','touch','uag','module'].forEach(k=>$(k).checked=s[k]==='1');
+          }
+          async function act(args){try{$('note').textContent='';await run(args);await refresh()}catch(e){show(e);refresh().catch(()=>{})}}
+          $('governor').onchange=e=>{e.target.blur();act('set governor '+e.target.value)};
+          ['fb','touch','uag','module'].forEach(k=>$(k).onchange=e=>act('set '+k+' '+(e.target.checked?1:0)));
+          $('save').onclick=()=>{
+            const list=$('games').value.split('\n').map(x=>x.trim()).filter(x=>/^[\w.]+$/.test(x));
+            $('games').value=list.join('\n');
+            act("games-set '"+btoa(list.join('\n')+'\n')+"'").then(()=>window.ksu&&ksu.toast('Daftar disimpan'));
+          };
+          $('restart').onclick=()=>act('restart');
+          document.querySelectorAll('[data-log]').forEach(b=>b.onclick=()=>run('log '+b.dataset.log).then(t=>$('log').textContent=t||'Log masih kosong.').catch(show));
+          refresh().then(()=>run('games')).then(t=>$('games').value=t.trim()).catch(e=>{$('state').textContent='';show(e)});
+          setInterval(()=>document.hidden||refresh().catch(show),3000);
+          </script></body></html>
+          EOS
+
       - name: Buat module KernelSU (heredoc) + orkestrator + kemas zip
         env:
           MODULES: ${{ inputs.modules }}
@@ -797,7 +928,16 @@ jobs:
             [ -f "$p/scaling_governor" ] && echo "governor $(basename $p): $(cat $p/scaling_governor)"
           done
 
-          [ -w /proc/sys/fbg/frame_boost_enabled ] && echo 1 > /proc/sys/fbg/frame_boost_enabled
+          FBV=1; [ -f "$DIR/fb_off" ] && FBV=0
+          [ -w /proc/sys/fbg/frame_boost_enabled ] && echo $FBV > /proc/sys/fbg/frame_boost_enabled
+
+          # governor pilihan dari WebUI
+          GOV=$(cat "$DIR/governor" 2>/dev/null)
+          if [ -n "$GOV" ]; then
+            for p in /sys/devices/system/cpu/cpufreq/policy*; do
+              grep -qw "$GOV" "$p/scaling_available_governors" && echo "$GOV" > "$p/scaling_governor" && echo "webui: $GOV di $p"
+            done
+          fi
 
           # KernelSU memasang file module dengan mode 0644: jangan andalkan bit executable
           if [ -f "$MODDIR/bin/fbd.sh" ]; then
@@ -965,7 +1105,7 @@ jobs:
                 ABS_MT_POSITION_*|BTN_TOUCH)
                   now=$SECONDS
                   if [ $((now - last)) -ge 1 ]; then
-                    wr 1 /proc/sys/fbg/input_boost_enabled
+                    [ -f "$DIR/no_touch" ] || wr 1 /proc/sys/fbg/input_boost_enabled
                     last=$now
                   fi ;;
               esac
